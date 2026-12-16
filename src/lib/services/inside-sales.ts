@@ -637,3 +637,18 @@ export async function updateStep(ctx: Ctx, stepId: string, patch: { name?: strin
   await audit(ctx, "sequence.update_step", "sequence_step", stepId, patch);
 }
 
+
+/* ------------------------------- Mailboxes ------------------------------- */
+
+/**
+ * Deletes a disconnected mailbox, as if it was never connected. Its unsent drafts and any
+ * inbound-lead source watching it are deleted with it (FK cascade). Emails already sent stay
+ * in each prospect's history (touches), which does not reference the mailbox.
+ */
+export async function removeMailbox(ctx: Ctx, id: string) {
+  const mb = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, id) });
+  if (!mb || (mb.userId !== ctx.user.id && ctx.user.role !== "ADMIN")) throw new ServiceError("Not your mailbox");
+  if (mb.status !== "DISCONNECTED") throw new ServiceError("Disconnect the mailbox before removing it");
+  await db.delete(schema.mailboxes).where(eq(schema.mailboxes.id, id));
+  await audit(ctx, "mailbox.remove", "mailbox", id, { email: mb.email, provider: mb.provider });
+}

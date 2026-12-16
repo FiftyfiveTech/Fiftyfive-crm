@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
-import { checkInboundNow, disconnectMailbox, runWorkerNow, toggleInboundSource, updateMailbox } from "@/lib/inside-actions";
+import { checkInboundNow, disconnectMailbox, removeMailbox, runWorkerNow, toggleInboundSource, updateMailbox } from "@/lib/inside-actions";
 
 const TZ = ["Asia/Dubai", "Asia/Qatar", "Asia/Riyadh", "Asia/Kolkata", "Europe/Stockholm", "Europe/London", "America/New_York", "America/Chicago", "America/Los_Angeles"];
 
@@ -22,6 +22,7 @@ export function MailboxRow({ mb }: { mb: { id: string; provider: string; email: 
         <div className="flex gap-2">
           {mb.status !== "CONNECTED" && <a className="btn-primary" href={`/api/mail/${mb.provider === "GOOGLE" ? "google" : "microsoft"}/start`}>Reconnect</a>}
           {mb.status !== "DISCONNECTED" && <button className="btn-danger" onClick={() => { if (confirm("Disconnect this mailbox? Sending stops until you reconnect.")) start(() => disconnectMailbox(mb.id)); }}>Disconnect</button>}
+          {mb.status === "DISCONNECTED" && <button className="btn-danger" onClick={() => { if (confirm(`Remove ${mb.email}? It disappears from the CRM as if it was never connected. Unsent drafts and any inbound-lead source on this inbox are deleted too. Emails already sent stay in each prospect's history.`)) start(() => removeMailbox(mb.id)); }}>Remove</button>}
         </div>
       </div>
       {mb.status !== "DISCONNECTED" && (

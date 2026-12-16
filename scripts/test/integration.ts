@@ -267,6 +267,20 @@ async function main() {
   const stats = await IS.outreachStats();
   log("Outreach stats:", JSON.stringify(stats.totals), `reply rate ${stats.replyRate}%`);
 
+  // 11. Remove a mailbox: gone as if never connected, sent-email history kept
+  const touchesBefore = (await db.select().from(schema.touches)).length;
+  assert.ok((await db.query.outbox.findMany({ where: eq(schema.outbox.mailboxId, mb1) })).length > 0, "mailbox has outbox rows to clean up");
+  await assert.rejects(IS.removeMailbox(ctx1, mb1), /Disconnect/, "a connected mailbox can't be removed");
+  await db.update(schema.mailboxes).set({ status: "DISCONNECTED", accessToken: "", refreshToken: null }).where(eq(schema.mailboxes.id, mb1));
+  await assert.rejects(IS.removeMailbox(ctx2, mb1), /Not your mailbox/, "a rep can't remove someone else's mailbox");
+  await IS.removeMailbox(ctx1, mb1);
+  assert.equal(await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mb1) }), undefined, "mailbox row deleted");
+  assert.equal((await db.query.outbox.findMany({ where: eq(schema.outbox.mailboxId, mb1) })).length, 0, "its drafts deleted");
+  assert.equal((await db.query.inboundSources.findMany({ where: eq(schema.inboundSources.mailboxId, mb1) })).length, 0, "its inbound source deleted");
+  assert.equal((await db.select().from(schema.touches)).length, touchesBefore, "sent-email history kept");
+  assert.ok(await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mb2) }), "other mailboxes untouched");
+  log("Disconnected mailbox removed: drafts and inbound source gone, sent history kept");
+
   console.log("\nAll integration checks passed.");
   process.exit(0);
 }

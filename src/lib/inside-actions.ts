@@ -15,6 +15,7 @@ import {
   previewIcpSearch,
   recordReply,
   refillList,
+  removeMailbox as removeMailboxService,
   skipStep,
   updateIcpList,
   updateStep,
@@ -193,6 +194,11 @@ export async function disconnectMailbox(id: string) {
   if (!mb || (mb.userId !== c.user.id && c.user.role !== "ADMIN")) throw new Error("Not your mailbox");
   await db.update(mailboxes).set({ status: "DISCONNECTED", accessToken: "", refreshToken: null }).where(eq(mailboxes.id, id));
   await audit(c, "mailbox.disconnect", "mailbox", id);
+  refresh();
+}
+
+export async function removeMailbox(id: string) {
+  await removeMailboxService(await ctx(), id);
   refresh();
 }
 
