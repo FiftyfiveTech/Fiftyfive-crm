@@ -160,8 +160,12 @@ async function main() {
   const all = await db.query.prospects.findMany({ where: eq(schema.prospects.icpListId, list.id), orderBy: (p, { asc }) => asc(p.createdAt) });
   await db.update(schema.prospects).set({ ownerId: u2.id }).where(sql`${schema.prospects.id} in (${sql.join([all[8].id, all[9].id].map((i) => sql`${i}`), sql`,`)})`);
 
-  // 3. Worker: drafts → review (Gmail) vs auto-send (Outlook). Pin to a Tuesday.
-  const tue = new Date("2026-12-15T10:00:00Z");
+  // 3. Worker: drafts → review (Gmail) vs auto-send (Outlook). Pin to the next Tuesday, 10:00 UTC:
+  // a future date, so prospects imported now are already due.
+  const tue = new Date();
+  tue.setUTCHours(10, 0, 0, 0);
+  tue.setUTCDate(tue.getUTCDate() + ((2 - tue.getUTCDay() + 7) % 7 || 7));
+  await db.update(schema.icpLists).set({ lastRefillAt: tue }).where(eq(schema.icpLists.id, list.id)); // the refill above counts as that day's
   let r = await runWorker(tue);
   assert.equal(r.drafts, 10);
   assert.equal(r.send.sent, 2, "only rep 2's auto-send emails go out");
@@ -235,7 +239,7 @@ async function main() {
   await db.update(schema.mailboxes).set({ sendWindowStart: 9, sendWindowEnd: 17, timezone: "Asia/Dubai" }).where(eq(schema.mailboxes.id, mb1));
   const before = gmail.filter((m) => m.sent).length;
   await db.update(schema.outbox).set({ status: "APPROVED" }).where(eq(schema.outbox.status, "DRAFT"));
-  await runWorker(new Date("2026-12-19T08:00:00Z"));
+  await runWorker(new Date(tue.getTime() + 4 * 864e5 - 2 * 36e5)); // the Saturday after, 08:00 UTC
   assert.equal(gmail.filter((m) => m.sent).length, before, "no sending on Saturday");
   log("No sends on weekends / outside the window");
 
@@ -262,6 +266,7 @@ async function main() {
 
   const stats = await IS.outreachStats();
   log("Outreach stats:", JSON.stringify(stats.totals), `reply rate ${stats.replyRate}%`);
+
   console.log("\nAll integration checks passed.");
   process.exit(0);
 }
