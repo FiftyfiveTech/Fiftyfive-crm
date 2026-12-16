@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "fiftyfive-crm": {
+      "type": "http",
+      "url": "https://crm.fiftyfivetech.io/api/mcp"
+    }
+  }
+}

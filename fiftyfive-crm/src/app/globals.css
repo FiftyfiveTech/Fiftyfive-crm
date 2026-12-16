@@ -1,0 +1,24 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: light; }
+body { @apply bg-canvas text-ink antialiased; font-family: Inter, system-ui, sans-serif; letter-spacing: -0.003em; }
+h1, h2, h3 { font-family: "Space Grotesk", Inter, sans-serif; letter-spacing: -0.02em; }
+h1 { letter-spacing: -0.03em; }
+
+@layer components {
+  .card { @apply rounded-[18px] border border-[#E7E9F0] bg-white shadow-[0_1px_2px_rgba(14,17,22,.03)]; }
+  .btn { @apply inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-[11px] px-4 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-50; }
+  .btn-primary { @apply btn bg-brand-500 font-semibold text-white hover:bg-brand-600; }
+  .btn-secondary { @apply btn border border-[#E7E9F0] bg-white text-ink hover:border-[#CBD0DB]; }
+  .btn-ghost { @apply btn text-slate-600 hover:bg-[#F1F3F8]; }
+  .btn-danger { @apply btn border border-red-200 bg-white text-red-700 hover:bg-red-50; }
+  .btn-success { @apply btn bg-[#E8F7F0] font-semibold text-[#0B6B4A] hover:bg-[#d6f1e5]; }
+  .input { @apply block min-h-[42px] w-full rounded-[11px] border border-[#E7E9F0] bg-white px-3 py-2 text-[15px] placeholder:text-slate-400 focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-100; }
+  .label { @apply mb-1 block text-xs font-medium text-[#5B6472]; }
+  .badge { @apply inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium; }
+  .th { @apply px-3.5 py-3 text-left text-xs font-semibold text-[#5B6472]; }
+  .td { @apply px-3.5 py-3 text-sm; }
+  .kpi-value { font-family: "Space Grotesk", Inter, sans-serif; letter-spacing: -0.02em; }
+}
