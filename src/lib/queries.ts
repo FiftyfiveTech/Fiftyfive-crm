@@ -1,9 +1,21 @@
 import "server-only";
-import { and, asc, desc, eq, ilike, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, count, desc, eq, ilike, isNull, lt, lte, or, sql, type SQL } from "drizzle-orm";
 import { db, schema } from "@/db";
 import type { Region, ServiceLine, Stage, LeadSource } from "@/db/schema";
 
-const { leads, companies, users, tasks } = schema;
+const { leads, companies, users, tasks, prospects } = schema;
+
+/** Sidebar badges: the user's overdue follow-ups, and today's outreach work (steps due today + replies to handle). */
+export async function myWorkCounts(userId: string) {
+  const end = new Date();
+  end.setHours(23, 59, 59, 999);
+  const [[{ overdue }], [{ due }], [{ replied }]] = await Promise.all([
+    db.select({ overdue: count() }).from(tasks).where(and(isNull(tasks.completedAt), lt(tasks.dueAt, new Date()), eq(tasks.assigneeId, userId))),
+    db.select({ due: count() }).from(prospects).where(and(eq(prospects.status, "ACTIVE"), lte(prospects.nextDueAt, end), eq(prospects.ownerId, userId))),
+    db.select({ replied: count() }).from(prospects).where(and(eq(prospects.status, "REPLIED"), eq(prospects.ownerId, userId))),
+  ]);
+  return { overdue, today: due + replied };
+}
 
 export async function listUsers() {
   return db.select({ id: users.id, name: users.name, email: users.email, role: users.role }).from(users).orderBy(asc(users.name));

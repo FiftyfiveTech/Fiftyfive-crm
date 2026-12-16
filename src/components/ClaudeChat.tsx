@@ -10,6 +10,12 @@ type Msg = { role: "user" | "assistant"; content: string; steps?: Step[]; error?
 
 const SUGGESTIONS = ["Run my day", "Handle my replies", "Weekly pipeline review", "Which deals have no next step?"];
 
+/** Other components open the chat with a prompt by dispatching this event; see askClaude(). */
+const ASK_EVENT = "claude:ask";
+export function askClaude(prompt: string) {
+  window.dispatchEvent(new CustomEvent<string>(ASK_EVENT, { detail: prompt }));
+}
+
 const Spark = ({ size = 18 }: { size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
     <path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M5.6 18.4l2.8-2.8M15.6 8.4l2.8-2.8" />
@@ -48,6 +54,14 @@ export function ClaudeChat({ firstName }: { firstName: string }) {
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => { box.current?.scrollTo({ top: box.current.scrollHeight }); }, [msgs, busy]);
+  // Keep the handler current without re-subscribing: it closes over the latest send().
+  const sendRef = useRef<(text: string) => void>(() => {});
+  sendRef.current = (text) => { setOpen(true); void send(text); };
+  useEffect(() => {
+    const onAsk = (e: Event) => sendRef.current((e as CustomEvent<string>).detail);
+    window.addEventListener(ASK_EVENT, onAsk);
+    return () => window.removeEventListener(ASK_EVENT, onAsk);
+  }, []);
   useEffect(() => {
     if (open) setTimeout(() => inputRef.current?.focus(), 50);
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };

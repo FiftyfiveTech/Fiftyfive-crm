@@ -4,9 +4,10 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { signOut } from "next-auth/react";
 import clsx from "clsx";
-import { LayoutDashboard, Users, Columns3, BellRing, Download, Settings, LogOut, Inbox, Target, Contact } from "lucide-react";
+import { LayoutDashboard, Users, Columns3, BellRing, Download, Settings, LogOut, Inbox, Target, Contact, CircleHelp } from "lucide-react";
 
 const NAV = [
+  { href: "/how-it-works", label: "How it works", icon: CircleHelp },
   { section: "Inside sales" },
   { href: "/today", label: "Today's activities", icon: Inbox, badge: "today" },
   { href: "/icp", label: "ICP lists", icon: Target },
