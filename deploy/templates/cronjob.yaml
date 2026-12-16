@@ -1,0 +1,6 @@
+{{- with (default "" .Values.cronJobs) }}
+{{- range (trimPrefix "b64:" . | b64dec | fromJsonArray) }}
+---
+{{ toYaml . }}
+{{- end }}
+{{- end }}
