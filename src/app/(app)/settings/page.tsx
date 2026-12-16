@@ -9,10 +9,11 @@ import { PageHeader } from "@/components/ui";
 import { AddUserForm, ChangePasswordForm } from "@/components/SettingsForms";
 import { CheckInboundButton, InboundToggle, MailboxRow, RunWorkerButton } from "@/components/SettingsInside";
 import { TEMPLATE_VARS } from "@/lib/templates";
+import { usageSummary } from "@/lib/ai-usage";
 
 export default async function SettingsPage({ searchParams }: { searchParams: { mail_error?: string; mail_connected?: string } }) {
   const me = await requireUser();
-  const [users, profile, myMailboxes, allMailboxes, sources, seq, claudeActions] = await Promise.all([
+  const [users, profile, myMailboxes, allMailboxes, sources, seq, claudeActions, usage] = await Promise.all([
     listUsers(),
     db.query.users.findFirst({ where: eq(schema.users.id, me.id) }),
     db.query.mailboxes.findMany({ where: eq(schema.mailboxes.userId, me.id), orderBy: asc(schema.mailboxes.createdAt) }),
@@ -20,6 +21,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: { m
     db.query.inboundSources.findMany({ orderBy: asc(schema.inboundSources.createdAt) }),
     getDefaultSequence(),
     db.query.auditLog.findMany({ where: eq(schema.auditLog.actor, "CLAUDE"), orderBy: desc(schema.auditLog.createdAt), limit: 15, with: undefined }),
+    me.role === "ADMIN" ? usageSummary() : Promise.resolve(null),
   ]);
   const steps = await stepsFor(seq.id);
   const appUrl = (process.env.APP_URL || process.env.NEXTAUTH_URL || "").replace(/\/$/, "");
@@ -113,8 +115,9 @@ export default async function SettingsPage({ searchParams }: { searchParams: { m
 
       <section className="card space-y-3 p-5" id="claude">
         <h2 className="text-sm font-semibold">Claude</h2>
-        <p className="text-sm text-slate-600"><b>In the CRM:</b> the <b>Ask Claude</b> button (bottom right) uses your Anthropic API key and the same tools as the connector. It asks before sending emails, spending Apollo credits or converting prospects.</p>
-        <p className="text-sm text-slate-600"><b>In Claude (chat, desktop, scheduled tasks):</b> add the connector below.</p>
+        <p className="text-sm text-slate-600"><b>In the CRM:</b> the <b>Ask Claude</b> button (bottom right) runs on the company&apos;s Anthropic API key (billed per question) and uses the same tools as the connector. It asks before sending emails, spending Apollo credits or converting prospects.</p>
+        {usage && <AskClaudeUsage usage={usage} userName={userName} />}
+        <p className="text-sm text-slate-600"><b>In Claude (chat, desktop, scheduled tasks):</b> add the connector below. It runs on each person&apos;s own Claude plan, not the company key.</p>
         <p className="text-sm text-slate-600">
           Lets Claude work in this CRM as each rep: build ICP lists, prepare the daily queue, draft and approve emails, triage replies, convert leads, move deals and report. Every action is recorded below.
         </p>
@@ -161,6 +164,45 @@ export default async function SettingsPage({ searchParams }: { searchParams: { m
         <p className="text-slate-600">Apollo: {process.env.APOLLO_API_KEY ? "connected" : "not connected (set APOLLO_API_KEY)"} · Google OAuth: {process.env.GOOGLE_CLIENT_ID ? "configured" : "not configured"} · Microsoft OAuth: {process.env.MICROSOFT_CLIENT_ID ? "configured" : "not configured"} · Background jobs: {process.env.CRON_SECRET ? "cron secret set" : "set CRON_SECRET"} · Ask Claude chat: {process.env.ANTHROPIC_API_KEY ? "on" : "off (set ANTHROPIC_API_KEY)"}</p>
         {me.role === "ADMIN" && <RunWorkerButton />}
       </section>
+    </div>
+  );
+}
+
+const usd = (n: number) => `$${n < 10 ? n.toFixed(2) : n.toFixed(0)}`;
+
+function AskClaudeUsage({ usage, userName }: { usage: Awaited<ReturnType<typeof usageSummary>>; userName: (id: string | null) => string }) {
+  const { dailyPerUser, monthlyBudgetUsd } = usage.limits;
+  const pct = monthlyBudgetUsd > 0 ? Math.min(100, Math.round((usage.monthCostUsd / monthlyBudgetUsd) * 100)) : 0;
+  return (
+    <div className="space-y-2 rounded-lg border border-[#E7E9F0] p-3 text-sm">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <b className="font-medium">Ask Claude usage this month</b>
+        <span>
+          {usd(usage.monthCostUsd)}
+          {monthlyBudgetUsd > 0 && <span className="text-slate-500"> of {usd(monthlyBudgetUsd)} budget</span>}
+        </span>
+      </div>
+      {monthlyBudgetUsd > 0 && (
+        <div className="h-2 overflow-hidden rounded-full bg-[#EEF0F4]" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Monthly budget used">
+          <div className={pct >= 90 ? "h-full bg-red-500" : pct >= 70 ? "h-full bg-amber-500" : "h-full bg-claude"} style={{ width: `${pct}%` }} />
+        </div>
+      )}
+      <p className="text-xs text-slate-500">
+        {dailyPerUser > 0 || monthlyBudgetUsd > 0
+          ? `Limits: ${dailyPerUser > 0 ? `${dailyPerUser} questions per rep per day (admins exempt)` : "no daily limit"} · ${monthlyBudgetUsd > 0 ? `${usd(monthlyBudgetUsd)} a month for the whole team` : "no monthly budget"}. `
+          : "No usage caps are set (optional: ASSISTANT_DAILY_LIMIT, ASSISTANT_MONTHLY_BUDGET_USD). "}
+        Costs are estimates from token counts; the Anthropic Console has the exact bill.
+      </p>
+      {usage.users.length === 0 ? <p className="text-slate-500">No questions yet this month.</p> : (
+        <table className="w-full">
+          <thead><tr className="border-b border-[#E7E9F0]"><th className="th pl-0">User</th><th className="th text-right">Today</th><th className="th text-right">This month</th><th className="th text-right">Est. cost</th></tr></thead>
+          <tbody className="divide-y divide-[#EEF0F4]">
+            {usage.users.map((u) => (
+              <tr key={u.userId ?? "deleted"}><td className="py-1.5">{userName(u.userId)}</td><td className="px-3 py-1.5 text-right">{u.today}</td><td className="px-3 py-1.5 text-right">{u.questions}</td><td className="px-3 py-1.5 text-right">{usd(u.costUsd)}</td></tr>
+            ))}
+          </tbody>
+        </table>
+      )}
     </div>
   );
 }

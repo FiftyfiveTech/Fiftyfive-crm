@@ -21,6 +21,9 @@ The domain must be **HTTPS on the standard port 443**, e.g. `https://crm.fiftyfi
 3. **Apollo:** go to Settings → Integrations → API, create a **master** key, and set it as `APOLLO_API_KEY`.
    - Job-posting filters need an Apollo plan that includes job postings data.
 4. **Anthropic** (for the in-app *Ask Claude* chat): create an API key at console.anthropic.com and set it as `ANTHROPIC_API_KEY`.
+   - Every question is billed to this key. Admins see usage and estimated cost per person under Settings → Claude.
+   - Overload protection is always on: one question at a time per user, and at most `ASSISTANT_MAX_CONCURRENT` (default 10) running at once; Claude's own rate-limit and "overloaded" errors are retried automatically.
+   - There are no usage caps by default. Optional: `ASSISTANT_DAILY_LIMIT` (questions per rep per day) and `ASSISTANT_MONTHLY_BUDGET_USD` (pause once the month's estimated spend reaches it). A monthly spend limit in the Anthropic Console is a good hard backstop.
 5. **Google Workspace** (Gmail):
    1. In Google Cloud Console, create a project and enable the **Gmail API**.
    2. Set the OAuth consent screen's user type to **Internal**. Only fiftyfivetech.io accounts can then connect, and Google doesn't need to verify the app.

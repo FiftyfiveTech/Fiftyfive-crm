@@ -34,7 +34,9 @@ Claude (connector + plugin) ───────▶ can do all of the above as 
 - Dashboard: inside-sales metrics (touches, reply rate, prospects → leads, results per ICP list) plus pipeline metrics.
 
 **Claude agent**
-- **Ask Claude chat** (bottom-right on every page): real Claude via `ANTHROPIC_API_KEY`, using the same 22 CRM tools as the connector. Sending emails, spending Apollo credits and converting prospects only run after the user says yes; everything is audited.
+- **Ask Claude chat** (bottom-right on every page): real Claude via `ANTHROPIC_API_KEY` (official Anthropic SDK), using the same 22 CRM tools as the connector. Sending emails, spending Apollo credits and converting prospects only run after the user says yes; everything is audited.
+  - Answers only CRM and sales questions. Prompt caching keeps repeated tool rounds cheap.
+  - Usage is recorded per question (`ai_usage`) and shown to admins in Settings → Claude. Overload protection: one question at a time per user, at most `ASSISTANT_MAX_CONCURRENT` at once. Optional caps (off by default): `ASSISTANT_DAILY_LIMIT`, `ASSISTANT_MONTHLY_BUDGET_USD`.
 - **Connector** at `{APP_URL}/api/mcp`: MCP (streamable HTTP) with OAuth 2.1 (dynamic client registration + PKCE). Each rep signs in, and Claude acts as that rep.
   - 22 tools: get_my_day, ICP lists, Apollo search, prospects, record_reply, email drafts and approval, leads, stages, activities, follow-ups, pipeline and outreach stats.
   - No delete tools. Every write is in the audit log (Settings → Claude connector).

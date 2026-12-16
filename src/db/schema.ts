@@ -1,5 +1,6 @@
 import {
   boolean,
+  doublePrecision,
   jsonb,
   pgTable,
   pgEnum,
@@ -403,6 +404,31 @@ export const auditLog = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => ({ createdIdx: index("audit_created_idx").on(t.createdAt) })
+);
+
+/** One row per question asked in the in-app Ask Claude chat: tokens and estimated cost, for limits and reporting. */
+export const aiUsage = pgTable(
+  "ai_usage",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+    model: text("model").notNull(),
+    /** Calls to the Claude API made while answering (one per tool round). */
+    requests: integer("requests").notNull().default(0),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    cacheReadTokens: integer("cache_read_tokens").notNull().default(0),
+    cacheWriteTokens: integer("cache_write_tokens").notNull().default(0),
+    /** Estimate from token counts and list prices; the Anthropic Console is the billing source of truth. */
+    costUsd: doublePrecision("cost_usd").notNull().default(0),
+    /** ok | refusal | max_tokens | round_limit | timeout | error */
+    outcome: text("outcome").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => ({
+    userCreatedIdx: index("ai_usage_user_created_idx").on(t.userId, t.createdAt),
+    createdIdx: index("ai_usage_created_idx").on(t.createdAt),
+  })
 );
 
 /* ======================= OAuth server for the Claude connector ======================= */
