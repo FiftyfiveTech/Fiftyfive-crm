@@ -64,13 +64,32 @@ export POSTGRES_PASSWORD=…        # same password as in DATABASE_URL
 docker compose -f docker-compose.prod.yml up -d --build
 ```
 
-This starts four services:
+This starts three services:
 - `db`: Postgres
-- `migrate`: runs once, migrates the database and creates the admin
-- `web`: the app, on port 3000
+- `web`: the app, on port 3000. Each time it starts, it applies pending migrations and creates the admin from `SEED_ADMIN_*` (password at least 12 characters) if that user doesn't exist yet.
 - `worker`: background jobs every 5 minutes
 
 Put HTTPS in front of port 3000. With Caddy, that's one line: `crm.fiftyfivetech.io { reverse_proxy localhost:3000 }`. Back up the `pgdata` volume, or use a managed database.
+
+## 2C. Deploy on Kubeship
+
+Kubeship builds the `Dockerfile` at the repository root on every push to `main` and deploys it with ArgoCD. The workflow, `.github/workflows/kubeship-fiftyfive-crm.yml`, is managed by Kubeship: change settings in the portal, not in the file.
+
+The image is the web app. When it starts, it applies migrations and creates the first admin, then listens on port 8080. Several replicas can start at once, because migrations run under a database lock.
+
+Set these for the service in the Kubeship portal:
+
+| Setting | Value |
+|---|---|
+| Dockerfile path | `Dockerfile` (the repository root). |
+| Port | `8080`. To use another port, set the `PORT` env var to the same number. |
+| Memory | Request `256Mi`, limit `512Mi`. The default limit of 128Mi is too small for Next.js under load. |
+| Health probe | `tcp` (the default). `http` with `/api/health` also works, but it restarts the pod whenever the database is unreachable. |
+| Host | `crm.fiftyfivetech.io` |
+| Env vars | Every variable from section 1. For the first start, also `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD` (at least 12 characters) and `SEED_ADMIN_NAME`. |
+| Cron job | Every 5 minutes (`*/5 * * * *`): `sh -c 'wget -qO- --header "Authorization: Bearer $CRON_SECRET" "$APP_URL/api/cron"'`. If the cron job doesn't receive the service's env vars, put the URL and secret in the command, or call the same URL from any external scheduler. |
+
+The database must be Postgres 13 or later, reachable from the cluster. If it requires SSL, add `?sslmode=require` to `DATABASE_URL`. That works when the server's certificate is publicly trusted, as on Azure Database for PostgreSQL. AWS RDS also needs its CA bundle.
 
 ## 3. After the first deploy (15 minutes)
 
@@ -84,15 +103,17 @@ Put HTTPS in front of port 3000. With Caddy, that's one line: `crm.fiftyfivetech
 8. **Connect Claude:**
    - On the Team plan, an Owner goes to Organization settings → Connectors → Add → Custom → Web and enters `https://crm.fiftyfivetech.io/api/mcp`. Each rep then clicks Connect.
    - On individual plans, each person adds it under Settings → Connectors.
-   - Edit `claude-plugin/.mcp.json` to use the same URL, and share the plugin.
+   - Set the same URL in the FiftyFive Sales plugin's `.mcp.json` (kept outside this repository), and share the plugin.
 
 ## 4. Before each update
 
 ```bash
 npm ci && npm run typecheck && npm run build
 npm run test:engine && npm run test:assistant     # against a DISPOSABLE database — they truncate tables
-npm run db:migrate                                 # against production, after backing it up
+npm run db:migrate                                 # Vercel only: Docker and Kubeship images migrate on start
 ```
+
+Back up the production database before deploying a change that adds a migration.
 
 ## Security notes
 - Mailbox tokens are AES-256-GCM encrypted at rest with `ENCRYPTION_KEY`.

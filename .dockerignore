@@ -1,0 +1,15 @@
+node_modules
+.next
+dist
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+.git
+# Kubeship: workflow, Helm chart, and the build secrets / scanner cache its workflow writes here
+.github
+deploy
+.ksbuild-secrets
+.trivycache
+# Claude plugin, kept locally (not part of the app)
+fiftyfive-sales-plugin

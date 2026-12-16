@@ -38,7 +38,7 @@ Claude (connector + plugin) ───────▶ can do all of the above as 
 - **Connector** at `{APP_URL}/api/mcp`: MCP (streamable HTTP) with OAuth 2.1 (dynamic client registration + PKCE). Each rep signs in, and Claude acts as that rep.
   - 22 tools: get_my_day, ICP lists, Apollo search, prospects, record_reply, email drafts and approval, leads, stages, activities, follow-ups, pipeline and outreach stats.
   - No delete tools. Every write is in the audit log (Settings → Claude connector).
-- **Plugin** in `claude-plugin/` with skills: `daily-prospecting`, `reply-triage`, `pipeline-review`, `build-icp-list`, `outreach-writing` (FiftyFive voice, regional proof points, UAE/Qatar no-link rule, 55talent.com link for US).
+- **Plugin** (FiftyFive Sales, kept outside this repository) with skills: `daily-prospecting`, `reply-triage`, `pipeline-review`, `build-icp-list`, `outreach-writing` (FiftyFive voice, regional proof points, UAE/Qatar no-link rule, 55talent.com link for US).
 
 ## Stack
 
@@ -81,7 +81,7 @@ Run it with `npm run worker` on a server, or let Vercel Cron call `/api/cron` (`
 1. Deploy the CRM to a public HTTPS URL on the standard port.
 2. **Team plan:** an Owner opens Organization settings → Connectors → Add → Custom → Web and enters `{APP_URL}/api/mcp`. Each rep clicks Connect and signs in to the CRM.
 3. **Individual Pro/Max:** Settings → Connectors → Add custom connector, same URL.
-4. Change the URL in `claude-plugin/.mcp.json` and add the plugin for the skills.
+4. Change the URL in the FiftyFive Sales plugin's `.mcp.json` and add the plugin for the skills.
 
 ### Tests
 `npm run typecheck`, `npm run build`, then `npm run test:engine` and `npm run test:assistant` (disposable DB).
@@ -123,7 +123,7 @@ src/
   lib/queries.ts      read queries & dashboard aggregates
   lib/apollo.ts       Apollo REST client
   lib/constants.ts    stages + probabilities, regions, service lines, sources
-scripts/              migrate + seed
+scripts/              migrate, seed, container startup, background worker
 drizzle/              SQL migrations
 ```
 

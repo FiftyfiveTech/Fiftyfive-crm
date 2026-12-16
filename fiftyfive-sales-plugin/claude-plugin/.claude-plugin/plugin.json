@@ -1,6 +1,0 @@
-{
-  "name": "fiftyfive-sales",
-  "version": "1.0.0",
-  "description": "FiftyFive Technologies inside-sales agent: builds ICP lists with hiring signals, runs the daily email/LinkedIn queue, triages replies into leads and reviews the pipeline in FiftyFive CRM.",
-  "author": { "name": "FiftyFive Technologies" }
-}

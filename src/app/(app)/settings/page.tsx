@@ -125,7 +125,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: { m
         <ol className="list-decimal space-y-1 pl-5 text-sm text-slate-600">
           <li><b>Team plan:</b> an Owner adds it under Organization settings → Connectors → Add → Custom → Web, using the URL above. Each rep then clicks Connect and signs in with their CRM account.</li>
           <li><b>Individual Pro/Max plan:</b> add it yourself under Settings → Connectors → Add custom connector.</li>
-          <li>Optional: install the FiftyFive Sales plugin (in the <code>claude-plugin</code> folder) for the daily routine, reply triage and pipeline review skills.</li>
+          <li>Optional: install the FiftyFive Sales plugin (ask your admin for it) for the daily routine, reply triage and pipeline review skills.</li>
         </ol>
         <h3 className="pt-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Recent actions by Claude</h3>
         {claudeActions.length === 0 ? <p className="text-sm text-slate-500">None yet.</p> : (
