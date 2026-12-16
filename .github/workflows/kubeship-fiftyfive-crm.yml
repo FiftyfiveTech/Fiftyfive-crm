@@ -1,5 +1,5 @@
 # Managed by Kubeship — builds the "fiftyfive-crm" service from this repo
-# (fiftyfive-crm/Dockerfile) and pushes it to ACR via GitHub OIDC.
+# (Dockerfile) and pushes it to ACR via GitHub OIDC.
 # One file per service: other services from this repo have their own.
 name: "Kubeship · fiftyfive-crm"
 on:
@@ -39,7 +39,7 @@ permissions:
   contents: read
 jobs:
   build:
-    name: "build fiftyfive-crm/Dockerfile"
+    name: "build Dockerfile"
     # Clusters run arm64, so the image is built natively on GitHub's arm64
     # runner (available to private repositories since 2026-01-29), not under
     # QEMU emulation on x86 — emulation made every RUN step several times
@@ -111,7 +111,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: fiftyfive-crm/Dockerfile
+          file: Dockerfile
           platforms: linux/arm64
           # push to ACR AND load the built image into the runner's local Docker,
           # so the Trivy step scans it locally (no registry pull, no extra IAM).
