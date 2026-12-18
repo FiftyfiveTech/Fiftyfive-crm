@@ -77,7 +77,8 @@ npm ci
 npm run typecheck
 npm run build
 npm run test:engine        # DISPOSABLE local database only — it truncates tables
-npm run test:assistant     # same
+npm run test:assistant     # same; needs the data test:engine leaves, so run it right after
+npm run test:send          # same (Send now, drafts, lead emails)
 ```
 
 - Run the app locally and click through anything you changed: login, Today, ICP lists, prospects, leads, pipeline, dashboard, settings and the Ask Claude chat.
