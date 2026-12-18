@@ -20,10 +20,11 @@ Claude (connector + plugin) ───────▶ can do all of the above as 
 **Inside sales**
 - **ICP lists:** Apollo people search by decision-maker title, company location, size and industry, plus **hiring signals**: roles in the company's active job posts, where the jobs are, minimum open roles and posting date. On import, emails are revealed (Apollo credits) and each company's matching job post is stored as its signal. Lists refill automatically every weekday from 07:00, up to their daily limit, and skip anyone already in the CRM.
 - **Sequence:** 6 steps over 14 days (intro email, LinkedIn connect, follow-up, LinkedIn message, case study, break-up). Wording, timing and subjects are editable in Settings, and templates use `{{hiring_role}}`, `{{company}}`, regional client examples and the rep's signature.
-- **Today's activities:** the rep's daily queue: email drafts to review and edit, "Approve & send all", LinkedIn steps with the message ready to copy, skip, and replies to handle.
+- **Today's activities:** the rep's daily queue. Every email can be edited, saved as a draft and sent with **Send now**, or with **Send all now** for up to 25 at a time. LinkedIn steps come with the message ready to copy; there's also skip, and replies to handle.
 - **Email sending (Gmail + Outlook):** each rep connects their own Google Workspace or Microsoft 365 mailbox (OAuth; tokens AES-256 encrypted).
-  - Choose **review mode** (approve drafts) or **auto-send**.
-  - Emails go out within a sending window, Mon–Fri, in the rep's time zone, with a daily cap and spread across runs.
+  - **Send now** sends at once from the rep's own inbox. Because a person chose to send it, it ignores the sending window, but it still respects the daily cap, only goes to prospects still in their sequence, never sends the same email twice, and is audit-logged.
+  - **Auto-send** (optional) also sends due emails for the rep in the background, within a sending window, Mon–Fri, in the rep's time zone, with the same daily cap.
+  - **Lead emails:** on a lead's page, **Email** sends a one-off email from the rep's inbox. It can reply in the original outreach thread, and it's logged in the lead's activity.
   - Follow-ups are sent as replies in the same thread (Gmail `threadId` + `In-Reply-To`; Outlook `createReply`).
 - **Reply detection:** every run checks each prospect's thread. A reply stops the sequence and shows up for triage; "unsubscribe / remove me" auto-closes the prospect; bounces mark it bounced.
 - **Reply outcomes:** Interested / Meeting booked convert the prospect into a lead (with all touches copied to the timeline and a "book discovery call" follow-up); Not now pauses for 60 days; Not interested, Wrong person and Unsubscribe close it.
@@ -71,7 +72,9 @@ npm run worker                # background jobs every 5 min (or call /api/cron f
 5. Detects replies and bounces.
 6. Imports 55talent.com enquiries.
 
-Run it with `npm run worker` on a server, or let Vercel Cron call `/api/cron` (`vercel.json` is included and sends `Authorization: Bearer $CRON_SECRET`).
+Run it with `npm run worker` on a server, or let Vercel Cron call `/api/cron` (`vercel.json` is included and sends `Authorization: Bearer $CRON_SECRET`). On Kubeship, add it as a cron job (see `DEPLOY.md`).
+
+**Send now** doesn't depend on this job. Reply and bounce detection, auto-send, ICP refills and 55talent imports do, so without a scheduler, replies are not picked up.
 
 ### Connecting mailboxes
 - **Google Workspace:** in Google Cloud, create an OAuth client (Web) and set the consent screen to **Internal**, so no Google verification is needed for fiftyfivetech.io accounts. Enable the Gmail API. Redirect: `{APP_URL}/api/mail/google/callback`.

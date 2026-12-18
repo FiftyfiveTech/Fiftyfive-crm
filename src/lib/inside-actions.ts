@@ -24,6 +24,7 @@ import {
 import { audit, ServiceError, type Ctx } from "@/lib/services/context";
 import { createInboundSource, syncInboundSources } from "@/lib/services/inbound";
 import { runWorker } from "@/lib/mail/worker";
+import { saveEmailDraft, sendLeadEmail, sendManyNow, sendProspectEmailNow } from "@/lib/mail/send-now";
 import type { ReplyOutcome } from "@/lib/constants";
 
 const { outbox, mailboxes, inboundSources, users } = schema;
@@ -167,6 +168,62 @@ export async function unapproveDraft(id: string) {
   await ctx();
   await db.update(outbox).set({ status: "DRAFT", approvedVia: null }).where(and(eq(outbox.id, id), eq(outbox.status, "APPROVED")));
   refresh();
+}
+
+const emailEdit = z.object({ subject: z.string().max(300), body: z.string().max(20_000) });
+
+/** Saves edits to a prospect's current email, creating the draft if needed. */
+export async function saveEmail(prospectId: string, subject: string, body: string) {
+  try {
+    const c = await ctx();
+    await saveEmailDraft(c, z.string().uuid().parse(prospectId), emailEdit.parse({ subject, body }));
+  } catch (e) {
+    return fail(e);
+  }
+  refresh();
+  return { ok: true as const };
+}
+
+/** Sends a prospect's current email right now from the rep's own inbox (with their edits, if any). */
+export async function sendNow(prospectId: string, edit?: { subject: string; body: string }) {
+  try {
+    const c = await ctx();
+    const r = await sendProspectEmailNow(c, z.string().uuid().parse(prospectId), edit ? emailEdit.parse(edit) : null);
+    refresh();
+    return { ok: true as const, message: `Sent to ${r.to}` };
+  } catch (e) {
+    refresh();
+    return fail(e);
+  }
+}
+
+/** Sends several prospects' current emails now (up to 25 per click, stops at the daily limit). */
+export async function sendAllNow(prospectIds: string[]) {
+  try {
+    const c = await ctx();
+    const ids = z.array(z.string().uuid()).max(500).parse(prospectIds);
+    const r = await sendManyNow(c, ids);
+    refresh();
+    const parts = [`Sent ${r.sent}`];
+    if (r.failed.length) parts.push(`${r.failed.length} not sent: ${r.failed[0].error}`);
+    if (r.skipped) parts.push(`${r.skipped} left for the next click`);
+    return { ok: true as const, message: parts.join(" · "), sent: r.sent, failed: r.failed.length };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** A one-off email to a lead from the rep's own inbox, logged in the lead's activity. */
+export async function emailLead(leadId: string, subject: string, body: string, inThread: boolean) {
+  try {
+    const c = await ctx();
+    const r = await sendLeadEmail(c, z.string().uuid().parse(leadId), emailEdit.parse({ subject, body }), { inThread });
+    revalidatePath(`/leads/${leadId}`);
+    refresh();
+    return { ok: true as const, message: `Sent to ${r.to}${r.inThread ? " (in the same thread)" : ""}` };
+  } catch (e) {
+    return fail(e);
+  }
 }
 
 /** Lets an admin trigger the background run from the UI (sending still respects windows and caps). */

@@ -10,7 +10,7 @@
 import { and, asc, eq, gte, inArray, isNotNull, lte, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
 import type { Mailbox } from "@/db/schema";
-import { systemCtx } from "@/lib/services/context";
+import { systemCtx, type Ctx } from "@/lib/services/context";
 import {
   advanceProspect,
   flagReplied,
@@ -87,22 +87,80 @@ export async function prepareDrafts(now = new Date()) {
 
 /* ---------------------------------- Send --------------------------------- */
 
+type OutboxRow = typeof outbox.$inferSelect;
+type ProspectRow = typeof prospects.$inferSelect;
+
+/** Emails already sent today from this mailbox, counted in the mailbox's own time zone. */
+export async function sentToday(mb: Pick<Mailbox, "id" | "timezone">) {
+  const [{ n }] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(outbox)
+    .where(
+      and(
+        eq(outbox.mailboxId, mb.id),
+        eq(outbox.status, "SENT"),
+        sql`(${outbox.sentAt} at time zone ${mb.timezone})::date = (now() at time zone ${mb.timezone})::date`
+      )
+    );
+  return n;
+}
+
+/**
+ * Sends one outbox row that the caller has already set to SENDING, then records it:
+ * outbox → SENT, prospect thread, touch, next step. On failure the row becomes FAILED
+ * (and the mailbox NEEDS_RECONNECT when the provider says so). Used by the background
+ * job and by "Send now", so both send the same way.
+ */
+export async function deliverOutbox(mb: Mailbox, o: OutboxRow, p: ProspectRow, ctx: Ctx) {
+  let res: Awaited<ReturnType<typeof sendEmail>>;
+  let inThread = false;
+  try {
+    const sameThread = p.threadId && p.mailboxId === mb.id;
+    const steps = await stepsFor((await db.query.icpLists.findFirst({ where: eq(icpLists.id, p.icpListId), columns: { sequenceId: true } }))?.sequenceId ?? null);
+    const step = steps.find((s) => s.position === o.stepPosition);
+    inThread = Boolean(sameThread && step?.replyInThread);
+    res = await sendEmail(mb, {
+      to: o.toEmail,
+      subject: o.subject,
+      body: o.body,
+      threadId: inThread ? p.threadId : null,
+      inReplyTo: inThread ? p.lastMessageId : null,
+    });
+  } catch (e) {
+    const msg = (e as Error).message;
+    await db.update(outbox).set({ status: "FAILED", error: msg.slice(0, 500) }).where(eq(outbox.id, o.id));
+    const reconnect = e instanceof MailError && e.reconnect;
+    if (reconnect) await db.update(mailboxes).set({ status: "NEEDS_RECONNECT", lastError: msg }).where(eq(mailboxes.id, mb.id));
+    return { ok: false as const, error: msg, reconnect };
+  }
+  // The email has left the inbox: from here on it is SENT, even if recording the rest fails,
+  // so it can never be sent a second time.
+  const sentAt = new Date();
+  await db.update(outbox).set({ status: "SENT", sentAt, providerMessageId: res.messageId, error: null }).where(eq(outbox.id, o.id));
+  try {
+    await db
+      .update(prospects)
+      .set({
+        mailboxId: mb.id,
+        threadId: inThread ? p.threadId : res.threadId,
+        lastMessageId: res.rfcMessageId ?? res.messageId,
+        lastSentAt: sentAt,
+      })
+      .where(eq(prospects.id, p.id));
+    await advanceProspect(ctx, p.id, "SENT", { subject: o.subject, body: o.body, providerMessageId: res.messageId });
+  } catch (e) {
+    console.error(`Sent outbox ${o.id} but could not record the step:`, (e as Error).message);
+  }
+  return { ok: true as const };
+}
+
 export async function sendApproved(now = new Date()) {
   const mbs = await db.select().from(mailboxes).where(eq(mailboxes.status, "CONNECTED"));
   let sent = 0;
   const errors: string[] = [];
   for (const mb of mbs) {
     if (!inSendWindow(mb, now)) continue;
-    const [{ n }] = await db
-      .select({ n: sql<number>`count(*)::int` })
-      .from(outbox)
-      .where(
-        and(
-          eq(outbox.mailboxId, mb.id),
-          eq(outbox.status, "SENT"),
-          sql`(${outbox.sentAt} at time zone ${mb.timezone})::date = (now() at time zone ${mb.timezone})::date`
-        )
-      );
+    const n = await sentToday(mb);
     const budget = Math.min(mb.perRunLimit, mb.dailyCap - n);
     if (budget <= 0) continue;
     const rows = await db
@@ -115,40 +173,15 @@ export async function sendApproved(now = new Date()) {
     for (const { o, p } of rows) {
       const owner = await ownerUser(p.ownerId);
       if (!owner) continue;
-      await db.update(outbox).set({ status: "SENDING" }).where(eq(outbox.id, o.id));
-      try {
-        const sameThread = p.threadId && p.mailboxId === mb.id;
-        const steps = await stepsFor((await db.query.icpLists.findFirst({ where: eq(icpLists.id, p.icpListId), columns: { sequenceId: true } }))?.sequenceId ?? null);
-        const step = steps.find((s) => s.position === o.stepPosition);
-        const res = await sendEmail(mb, {
-          to: o.toEmail,
-          subject: o.subject,
-          body: o.body,
-          threadId: sameThread && step?.replyInThread ? p.threadId : null,
-          inReplyTo: sameThread && step?.replyInThread ? p.lastMessageId : null,
-        });
-        const sentAt = new Date();
-        await db.update(outbox).set({ status: "SENT", sentAt, providerMessageId: res.messageId, error: null }).where(eq(outbox.id, o.id));
-        await db
-          .update(prospects)
-          .set({
-            mailboxId: mb.id,
-            threadId: sameThread && step?.replyInThread ? p.threadId : res.threadId,
-            lastMessageId: res.rfcMessageId ?? res.messageId,
-            lastSentAt: sentAt,
-          })
-          .where(eq(prospects.id, p.id));
-        const ctx = { ...systemCtx(owner), actor: o.approvedVia === "CLAUDE" ? ("CLAUDE" as const) : ("SYSTEM" as const) };
-        await advanceProspect(ctx, p.id, "SENT", { subject: o.subject, body: o.body, providerMessageId: res.messageId });
-        sent++;
-      } catch (e) {
-        const msg = (e as Error).message;
-        errors.push(`${mb.email}: ${msg}`);
-        await db.update(outbox).set({ status: "FAILED", error: msg.slice(0, 500) }).where(eq(outbox.id, o.id));
-        if (e instanceof MailError && e.reconnect) {
-          await db.update(mailboxes).set({ status: "NEEDS_RECONNECT", lastError: msg }).where(eq(mailboxes.id, mb.id));
-          break;
-        }
+      // Claim the row, so "Send now" and this job never send the same email twice.
+      const claimed = await db.update(outbox).set({ status: "SENDING" }).where(and(eq(outbox.id, o.id), eq(outbox.status, "APPROVED"))).returning({ id: outbox.id });
+      if (!claimed.length) continue;
+      const ctx = { ...systemCtx(owner), actor: o.approvedVia === "CLAUDE" ? ("CLAUDE" as const) : ("SYSTEM" as const) };
+      const r = await deliverOutbox(mb, o, p, ctx);
+      if (r.ok) sent++;
+      else {
+        errors.push(`${mb.email}: ${r.error}`);
+        if (r.reconnect) break;
       }
     }
   }

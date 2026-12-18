@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { requireUser } from "@/lib/auth";
 import { db, schema } from "@/db";
 import { renderStep, repliesToTriage, todayQueue, touchesToday } from "@/lib/services/inside-sales";
+import { emailForStep } from "@/lib/mail/send-now";
 import { PageHeader } from "@/components/ui";
 import { TodayClient, type QueueItem } from "@/components/TodayClient";
 import { fullName } from "@/lib/constants";
@@ -21,7 +22,11 @@ export default async function TodayPage({ searchParams }: { searchParams: { scop
   const items: QueueItem[] = [];
   for (const q of queue.slice(0, 150)) {
     const p = q.prospect;
-    const preview = q.draft ? { subject: q.draft.subject, body: q.draft.body } : await renderStep(p.id, q.step);
+    const preview = q.draft
+      ? { subject: q.draft.subject, body: q.draft.body }
+      : q.step.channel === "EMAIL"
+        ? await emailForStep(p.id, q.step)
+        : await renderStep(p.id, q.step);
     items.push({
       id: p.id,
       name: fullName(p),
@@ -32,6 +37,7 @@ export default async function TodayPage({ searchParams }: { searchParams: { scop
       linkedinUrl: p.linkedinUrl,
       listName: p.icpList.name,
       owner: p.owner?.name ?? null,
+      mine: p.ownerId === me.id,
       signal: p.hiringSignal,
       dueAt: p.nextDueAt!.toISOString(),
       step: { name: q.step.name, channel: q.step.channel, position: q.step.position, index: p.currentStep, total: q.totalSteps },
@@ -54,7 +60,7 @@ export default async function TodayPage({ searchParams }: { searchParams: { scop
       />
       {!mailbox && (
         <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-          Connect your Gmail or Outlook in <Link href="/settings" className="font-medium underline">Settings</Link> so emails are drafted and sent from your inbox, and replies are detected automatically. Until then, copy each email and mark it sent.
+          Connect your Gmail or Outlook in <Link href="/settings" className="font-medium underline">Settings</Link> to edit and send emails straight from here. Replies are then detected automatically. Until then, copy each email and mark it sent.
         </div>
       )}
       {mailbox && mailbox.status !== "CONNECTED" && (
@@ -67,6 +73,8 @@ export default async function TodayPage({ searchParams }: { searchParams: { scop
         more={Math.max(0, queue.length - items.length)}
         done={done}
         autoSend={Boolean(mailbox?.autoSend && mailbox.status === "CONNECTED")}
+        canSend={mailbox?.status === "CONNECTED"}
+        mailboxEmail={mailbox?.status === "CONNECTED" ? mailbox.email : null}
         replies={replies.map((r) => ({ id: r.id, name: fullName(r), company: r.company?.name ?? null, list: r.icpList.name, summary: r.replySummary ?? "" }))}
       />
     </>

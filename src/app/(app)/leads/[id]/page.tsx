@@ -4,7 +4,10 @@ import { format, formatDistanceToNow } from "date-fns";
 import { Mail, Phone, Linkedin, Building2, Pencil } from "lucide-react";
 import { getLead, listUsers } from "@/lib/queries";
 import { requireUser } from "@/lib/auth";
-import { ActivityComposer, DeleteLeadButton, EnrichButton, StageSelect, TaskPanel } from "@/components/LeadActions";
+import { ActivityComposer, DeleteLeadButton, EnrichButton, LeadEmailComposer, StageSelect, TaskPanel } from "@/components/LeadActions";
+import { eq } from "drizzle-orm";
+import { db, schema } from "@/db";
+import { leadThread } from "@/lib/mail/send-now";
 import { formatUSD, fullName, regionLabel, serviceLabel, sourceLabel, stageProbability } from "@/lib/constants";
 
 const ACTIVITY_DOT: Record<string, string> = {
@@ -17,6 +20,13 @@ export default async function LeadPage({ params }: { params: { id: string } }) {
   const [lead, users] = await Promise.all([getLead(params.id), listUsers()]);
   if (!lead) notFound();
   const canDelete = me.role === "ADMIN" || lead.ownerId === me.id;
+  const canEmail = me.role === "ADMIN" || !lead.ownerId || lead.ownerId === me.id;
+  const [mailbox, profile] = await Promise.all([
+    db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.userId, me.id) }),
+    db.query.users.findFirst({ where: eq(schema.users.id, me.id), columns: { signature: true } }),
+  ]);
+  const connected = mailbox?.status === "CONNECTED" ? mailbox : null;
+  const thread = connected ? await leadThread(lead.id, connected.id) : null;
 
   return (
     <div className="mx-auto max-w-6xl">
@@ -41,6 +51,17 @@ export default async function LeadPage({ params }: { params: { id: string } }) {
 
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
+          {canEmail && (
+            <LeadEmailComposer
+              leadId={lead.id}
+              to={lead.email}
+              firstName={lead.firstName}
+              fromEmail={connected?.email ?? null}
+              mailboxIssue={mailbox && !connected ? `your mailbox ${mailbox.email} needs to be reconnected in Settings.` : null}
+              threadSubject={thread?.subject ?? null}
+              signature={profile?.signature ?? null}
+            />
+          )}
           <ActivityComposer leadId={lead.id} />
           <div className="card p-4">
             <h2 className="mb-4 text-sm font-semibold">Activity</h2>

@@ -3,7 +3,8 @@
 import { useFormState, useFormStatus } from "react-dom";
 import { useRef, useState, useTransition, useEffect } from "react";
 import { format, isPast, isToday } from "date-fns";
-import { Check, Clock, Trash2, Sparkles } from "lucide-react";
+import { Check, Clock, Trash2, Sparkles, Mail } from "lucide-react";
+import { emailLead } from "@/lib/inside-actions";
 import clsx from "clsx";
 import {
   addActivity, addTask, completeTask, deleteLead, deleteTask, enrichLeadFromApollo, moveStage, snoozeTask,
@@ -157,5 +158,79 @@ export function DeleteLeadButton({ leadId }: { leadId: string }) {
       onClick={() => { if (confirm("Delete this lead and its history? This can't be undone.")) start(() => deleteLead(leadId)); }}>
       <Trash2 size={14} /> Delete
     </button>
+  );
+}
+
+/** Write and send an email to the lead from the rep's own inbox. Shown above the activity log. */
+export function LeadEmailComposer(props: {
+  leadId: string;
+  to: string | null;
+  firstName: string | null;
+  fromEmail: string | null;
+  mailboxIssue: string | null;
+  threadSubject: string | null;
+  signature: string | null;
+}) {
+  const { leadId, to, firstName, fromEmail, mailboxIssue, threadSubject, signature } = props;
+  const blankBody = `Hi ${firstName || "there"},\n\n\n\n${signature ?? ""}`.trimEnd() + "\n";
+  const [open, setOpen] = useState(false);
+  const [inThread, setInThread] = useState(Boolean(threadSubject));
+  const [subject, setSubject] = useState(threadSubject ? `Re: ${threadSubject.replace(/^re:\s*/i, "")}` : "");
+  const [body, setBody] = useState(blankBody);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [pending, start] = useTransition();
+
+  if (!to) return null;
+  if (!fromEmail) {
+    return (
+      <div className="card p-4 text-sm text-slate-600">
+        <span className="font-medium text-slate-800">Email {to}</span> — {mailboxIssue ?? "connect your Gmail or Outlook in Settings to send emails from here."}
+      </div>
+    );
+  }
+  const toggleThread = (v: boolean) => {
+    setInThread(v);
+    if (v && threadSubject) setSubject(`Re: ${threadSubject.replace(/^re:\s*/i, "")}`);
+  };
+  const send = () => {
+    if (!subject.trim() || !body.trim()) { setMsg({ ok: false, text: "Add a subject and a message." }); return; }
+    if (!window.confirm(`Send this email to ${to} now from ${fromEmail}?`)) return;
+    start(async () => {
+      const r = await emailLead(leadId, subject, body, inThread);
+      if (r.ok) {
+        setMsg({ ok: true, text: `✓ ${r.message}. It's in the activity log below.` });
+        setOpen(false);
+        setBody(blankBody);
+        if (!inThread) setSubject("");
+      } else setMsg({ ok: false, text: r.error });
+    });
+  };
+
+  return (
+    <div className="card p-4">
+      {!open ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <button className="btn-primary" onClick={() => { setOpen(true); setMsg(null); }}><Mail size={14} /> Email {firstName || "lead"}</button>
+          <span className="text-sm text-slate-500">Sent from {fromEmail} to {to}</span>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <div className="text-xs text-slate-500">From {fromEmail} · To {to}</div>
+          {threadSubject && (
+            <label className="flex items-center gap-2 text-sm text-slate-600">
+              <input type="checkbox" checked={inThread} onChange={(e) => toggleThread(e.target.checked)} />
+              Reply in the same thread as the outreach (“{threadSubject}”)
+            </label>
+          )}
+          <input className="input" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Subject" aria-label="Subject" maxLength={300} />
+          <textarea className="input font-[inherit]" rows={10} value={body} onChange={(e) => setBody(e.target.value)} aria-label="Message" />
+          <div className="flex flex-wrap items-center gap-2">
+            <button className="btn-primary" disabled={pending} onClick={send}>{pending ? "Sending…" : "Send"}</button>
+            <button className="btn-secondary" disabled={pending} onClick={() => setOpen(false)}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {msg && <p className={clsx("mt-2 text-sm", msg.ok ? "text-emerald-700" : "text-red-600")} role="status">{msg.text}</p>}
+    </div>
   );
 }

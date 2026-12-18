@@ -98,7 +98,7 @@ The database must be Postgres 13 or later, reachable from the cluster. If it req
 
 1. Open the site and sign in as the admin. **Change the password** under Settings.
 2. Go to **Settings → Team** and add Sagar and the other reps, each with a temporary password.
-3. Each rep connects their inbox under **Settings → Your mailbox**. Start in **review mode**.
+3. Each rep connects their inbox under **Settings → Your mailbox**, then sends from **Today's activities** with **Send now**. Leave auto-send off at first.
 4. Set the email signature, then read through the **sequence wording** in Settings.
 5. If you want 55talent.com enquiries captured: under **Settings → Inbound leads**, add the inbox that receives the 55talent emails. Then send one test enquiry and check that it appears under Leads.
 6. Create the first ICP list (**ICP lists → New ICP list**). Start with a daily limit of 10–25.
