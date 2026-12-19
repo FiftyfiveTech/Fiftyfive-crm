@@ -76,12 +76,14 @@ These protect the sales team, the email domain and Apollo credits. Don't remove 
 npm ci
 npm run typecheck
 npm run build
-npm run test:engine        # DISPOSABLE local database only — it truncates tables
-npm run test:assistant     # same; needs the data test:engine leaves, so run it right after
-npm run test:send          # same (Send now, drafts, lead emails)
+# DISPOSABLE local database only — these truncate tables. In this order:
+npm run test:engine        # engine: 4-step flow, spacing, Marketing list, workspaces, upload, delete, inbound
+npm run test:send          # Send now, drafts, Send all queue, lead emails
+npm run test:team          # invites, roles, deactivate, workspace checks in Claude's tools, Write/Build with Claude
+SKIP_INBOUND=1 npm run test:engine && npm run test:assistant   # the assistant test needs this data
 ```
 
-- Run the app locally and click through anything you changed: login, Today, ICP lists, prospects, leads, pipeline, dashboard, settings and the Ask Claude chat.
+- Run the app locally and click through anything you changed: login, both workspaces, Today, ICP lists, prospects, Marketing list, leads, pipeline, dashboard, Team & access, settings and the Ask Claude chat.
 - The production container is small: **128 MiB memory limit**, arm64. Avoid heavy dependencies, large in-memory loads and long work inside a web request. Long work belongs in the worker or cron (`src/lib/mail/worker.ts`).
 - If a check fails or couldn't be run, say so plainly in the approval message. Don't push around it.
 
