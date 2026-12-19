@@ -63,7 +63,7 @@ async function main() {
 
   const user = await db.query.users.findFirst({ where: eq(schema.users.role, "ADMIN") });
   assert.ok(user, "run integration.ts first");
-  const ctx = { user: { id: user.id, name: user.name, email: user.email, role: user.role }, actor: "CLAUDE" as const };
+  const ctx = { user: { id: user.id, name: user.name, email: user.email, role: user.role }, actor: "CLAUDE" as const, workspace: "SOFTWARE" as const, allowedWorkspaces: ["SOFTWARE" as const] };
 
   // A draft to approve
   const p = await db.query.prospects.findFirst({ where: and(eq(schema.prospects.status, "ACTIVE"), eq(schema.prospects.ownerId, user.id)) });

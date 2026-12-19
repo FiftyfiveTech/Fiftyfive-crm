@@ -19,7 +19,7 @@ export async function GET(req: Request, { params }: { params: { provider: string
   if (err || !code) return NextResponse.redirect(new URL(`/settings?mail_error=${encodeURIComponent(err ?? "no_code")}`, appUrl()));
   try {
     const id = await connectMailbox(provider, session.user.id, code);
-    await audit({ user: session.user, actor: "USER" }, "mailbox.connect", "mailbox", id, { provider });
+    await audit({ user: session.user, actor: "USER", workspace: "SOFTWARE" }, "mailbox.connect", "mailbox", id, { provider });
     const res = NextResponse.redirect(new URL("/settings?mail_connected=1", appUrl()));
     res.cookies.delete("mail_oauth_state");
     return res;

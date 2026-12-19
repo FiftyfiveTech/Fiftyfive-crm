@@ -16,9 +16,10 @@
     "worker": "tsx scripts/worker.ts",
     "worker:once": "tsx scripts/worker.ts --once",
     "check:env": "tsx scripts/check-env.ts",
-    "test:engine": "tsx scripts/test/integration.ts",
+    "test:engine": "tsx --conditions=react-server scripts/test/integration.ts",
     "test:send": "tsx scripts/test/send-now.ts",
-    "test:assistant": "tsx scripts/test/assistant.ts"
+    "test:assistant": "tsx scripts/test/assistant.ts",
+    "test:team": "tsx --conditions=react-server scripts/test/team-ai.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.21.0",

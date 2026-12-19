@@ -24,7 +24,7 @@ export default async function AuthorizePage({ searchParams }: { searchParams: SP
     if (fd.get("decision") === "allow") {
       const code = await createCode({ clientId: client_id!, userId: user.id, redirectUri: redirect_uri!, codeChallenge: code_challenge!, scope: scope ?? null });
       back.searchParams.set("code", code);
-      await audit({ user, actor: "USER" }, "claude.authorize", "oauth_client", client_id!);
+      await audit({ user, actor: "USER", workspace: user.workspace }, "claude.authorize", "oauth_client", client_id!);
     } else {
       back.searchParams.set("error", "access_denied");
     }

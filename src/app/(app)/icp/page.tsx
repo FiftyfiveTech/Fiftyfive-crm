@@ -1,7 +1,7 @@
 import Link from "next/link";
-import { asc } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { formatDistanceToNow } from "date-fns";
-import { Plus } from "lucide-react";
+import { Plus, Sparkles } from "lucide-react";
 import { db, schema } from "@/db";
 import { requireUser } from "@/lib/auth";
 import { icpListStats } from "@/lib/services/inside-sales";
@@ -9,24 +9,29 @@ import { Empty, PageHeader } from "@/components/ui";
 import { regionLabel, serviceLabel, EMPLOYEE_RANGES } from "@/lib/constants";
 
 export default async function IcpListsPage() {
-  await requireUser();
+  const me = await requireUser();
   const [lists, stats] = await Promise.all([
-    db.query.icpLists.findMany({ with: { owner: { columns: { name: true } } }, orderBy: asc(schema.icpLists.createdAt) }),
-    icpListStats(),
+    db.query.icpLists.findMany({ where: eq(schema.icpLists.workspace, me.workspace), with: { owner: { columns: { name: true } } }, orderBy: asc(schema.icpLists.createdAt) }),
+    icpListStats(undefined, me.workspace),
   ]);
   return (
     <>
       <PageHeader
         title="ICP lists"
         subtitle="Each list is a set of Apollo filters plus hiring signals. Its prospects enter the outreach sequence and the list refills every morning."
-        actions={<Link href="/icp/new" className="btn-primary"><Plus size={16} /> New ICP list</Link>}
+        actions={
+          <div className="flex flex-wrap gap-2">
+            <Link href="/icp/new?ai=1" className="btn-secondary border-[#f0d5c9] text-[#C96442]"><Sparkles size={16} /> Build with Claude</Link>
+            <Link href="/icp/new" className="btn-primary"><Plus size={16} /> New ICP list</Link>
+          </div>
+        }
       />
       {lists.length === 0 ? (
         <Empty>No ICP lists yet. <Link href="/icp/new" className="text-brand-600 underline">Create your first one</Link>.</Empty>
       ) : (
         <div className="grid gap-4 md:grid-cols-2 2xl:grid-cols-3">
           {lists.map((l) => {
-            const s = stats.find((x) => x.listId === l.id) ?? { total: 0, contacted: 0, replied: 0, converted: 0, active: 0, bounced: 0 };
+            const s = stats.find((x) => x.listId === l.id) ?? { total: 0, contacted: 0, replied: 0, converted: 0, active: 0, marketing: 0, bounced: 0 };
             const c = l.criteria;
             return (
               <Link key={l.id} href={`/icp/${l.id}`} className="card flex flex-col gap-3 p-4 transition hover:border-brand-500">

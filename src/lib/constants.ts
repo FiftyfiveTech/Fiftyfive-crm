@@ -1,4 +1,17 @@
-import type { Region, ServiceLine, Stage, LeadSource, ActivityType } from "@/db/schema";
+import type { Region, ServiceLine, Stage, LeadSource, ActivityType, Workspace } from "@/db/schema";
+
+export const WORKSPACE_INFO: Record<Workspace, { name: string; full: string; color: string; desc: string; defaultService: ServiceLine }> = {
+  SOFTWARE: { name: "Software Engineering", full: "FiftyFive Software Engineering", color: "#3B5BFD", desc: "Engineering teams: staff augmentation, AI & data, custom development", defaultService: "STAFF_AUGMENTATION" },
+  GAMING: { name: "Gaming", full: "FiftyFive Gaming", color: "#7C3AED", desc: "Game development for game and animation studios: developers, MVPs, art", defaultService: "GAME_STUDIO" },
+};
+export const WORKSPACE_LIST: Workspace[] = ["SOFTWARE", "GAMING"];
+export const isWorkspace = (v: unknown): v is Workspace => v === "SOFTWARE" || v === "GAMING";
+
+/** Days to wait for a reply after the closing step before a prospect moves to the Marketing list */
+/** How a step's day is shown: day 0 is the start, then days after the start (0, 4, 9, 14). */
+export const dayLabel = (offset: number) => (offset === 0 ? "Day 0 · start" : `Day ${offset}`);
+
+export const MARKETING_WAIT_DAYS = 5;
 
 export const STAGES: { value: Stage; label: string; probability: number }[] = [
   { value: "NEW", label: "New", probability: 0.05 },
@@ -85,7 +98,8 @@ export const PROSPECT_STATUSES = [
   { value: "CONVERTED", label: "Converted to lead" },
   { value: "SNOOZED", label: "Snoozed" },
   { value: "NOT_INTERESTED", label: "Not interested" },
-  { value: "FINISHED", label: "No reply" },
+  { value: "FINISHED", label: "Waiting for reply" },
+  { value: "MARKETING", label: "Marketing list" },
   { value: "BOUNCED", label: "Bounced" },
   { value: "UNSUBSCRIBED", label: "Unsubscribed" },
 ] as const;
@@ -106,6 +120,18 @@ export const EMPLOYEE_RANGES = [
   { value: "501,1000", label: "501–1000" }, { value: "1001,5000", label: "1001–5000" }, { value: "5001,10000", label: "5001+" },
 ];
 export const INDUSTRIES = ["SaaS", "Fintech", "Healthtech", "E-commerce", "Logistics", "Construction", "Energy", "Gaming"];
+
+/** ICP builder choices per workspace (Gaming targets game & animation studios). */
+export const ICP_OPTIONS: Record<Workspace, { roles: string[]; titles: string[]; locations: string[]; jobLocations: string[]; industries: string[] }> = {
+  SOFTWARE: { roles: HIRING_ROLES, titles: DECISION_TITLES, locations: LOCATIONS, jobLocations: JOB_LOCATIONS, industries: INDUSTRIES },
+  GAMING: {
+    roles: ["Unity Developer", "Unreal Engineer", "Game Programmer", "Gameplay Engineer", "Game Artist", "2D Artist", "3D Artist", "Animator", "Technical Artist", "Game Designer", "QA Tester", "Sound Designer"],
+    titles: ["Studio Head", "CEO", "Founder", "Head of Production", "Executive Producer", "Producer", "Creative Director", "Technical Director", "Head of Art", "Animation Director"],
+    locations: ["United States", "Sweden", "Finland", "United Kingdom", "Germany", "Netherlands", "Poland", "Canada", "France"],
+    jobLocations: ["United States", "Sweden", "Finland", "United Kingdom", "Germany", "Remote"],
+    industries: ["Game development", "Mobile games", "Casual games", "PC & console games", "Game publishing", "Animation studio", "VFX & animation"],
+  },
+};
 
 export type ReplyOutcome = "INTERESTED" | "MEETING" | "NOT_NOW" | "NOT_INTERESTED" | "WRONG_PERSON" | "UNSUBSCRIBE";
 export const REPLY_OUTCOMES: { value: ReplyOutcome; label: string; hint: string }[] = [

@@ -10,7 +10,8 @@ import { db, schema } from "@/db";
 import { audit, type Ctx } from "@/lib/services/context";
 import * as IS from "@/lib/services/inside-sales";
 import * as LS from "@/lib/services/leads";
-import { fullName, stageLabel } from "@/lib/constants";
+import { fullName, stageLabel, WORKSPACE_INFO } from "@/lib/constants";
+import type { Workspace } from "@/db/schema";
 
 type Annotations = { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean; title?: string };
 type Tool<S extends z.ZodTypeAny = z.ZodTypeAny> = {
@@ -45,6 +46,24 @@ const toCriteria = (c: z.infer<typeof criteria>) => ({
   hiringRoles: c.hiring_roles, jobLocations: c.job_locations, minOpenJobs: c.min_open_jobs, postedWithinDays: c.posted_within_days,
 });
 
+/** Records outside the request's workspace can't be read or changed through Claude. */
+async function prospectInWs(ctx: Ctx, id: string) {
+  const p = await db.query.prospects.findFirst({ where: eq(schema.prospects.id, id), columns: { workspace: true } });
+  if (!p) throw new Error("Prospect not found");
+  if (p.workspace !== ctx.workspace) {
+    if (!(ctx.allowedWorkspaces ?? [ctx.workspace]).includes(p.workspace)) throw new Error("Prospect not found");
+    throw new Error(`That prospect is in the ${WORKSPACE_INFO[p.workspace].name} workspace. Call again with workspace "${p.workspace}".`);
+  }
+}
+async function leadInWs(ctx: Ctx, id: string) {
+  const l = await db.query.leads.findFirst({ where: eq(schema.leads.id, id), columns: { workspace: true } });
+  if (!l) throw new Error("Lead not found");
+  if (l.workspace !== ctx.workspace) {
+    if (!(ctx.allowedWorkspaces ?? [ctx.workspace]).includes(l.workspace)) throw new Error("Lead not found");
+    throw new Error(`That lead is in the ${WORKSPACE_INFO[l.workspace].name} workspace. Call again with workspace "${l.workspace}".`);
+  }
+}
+
 async function userByEmail(email?: string) {
   if (!email) return undefined;
   const u = await db.query.users.findFirst({ where: eq(schema.users.email, email.toLowerCase()), columns: { id: true } });
@@ -56,29 +75,34 @@ export const TOOLS: Tool[] = [
   /* ------------------------------ Overview ------------------------------ */
   tool({
     name: "get_my_day",
-    description: "Start here. The signed-in rep's day: outreach due today (emails, LinkedIn, calls), drafts waiting for approval, replies to triage, overdue lead follow-ups and pipeline headline numbers.",
+    description: "Start here. The signed-in rep's day in this workspace: prospects whose step is due today (each step = an email + a LinkedIn action; the next step only unlocks when both are done), drafts, the Send all queue, replies to triage, overdue lead follow-ups and pipeline headline numbers.",
     schema: z.object({ team: z.boolean().default(false).describe("true = whole team instead of just me") }),
     annotations: READ,
     run: async (ctx, a) => {
       const owner = a.team ? undefined : ctx.user.id;
-      const [queue, replies, done, pipeline] = await Promise.all([IS.todayQueue(owner), IS.repliesToTriage(owner), IS.touchesToday(owner), LS.pipelineSummary(owner)]);
+      const [queue, replies, done, pipeline] = await Promise.all([IS.todayQueue(ctx.workspace, owner), IS.repliesToTriage(ctx.workspace, owner), IS.touchesToday(ctx.workspace, owner), LS.pipelineSummary(ctx.workspace, owner)]);
       const overdue = await db
         .select({ id: schema.tasks.id, title: schema.tasks.title, dueAt: schema.tasks.dueAt, leadId: schema.tasks.leadId })
         .from(schema.tasks)
-        .where(and(isNull(schema.tasks.completedAt), lt(schema.tasks.dueAt, new Date()), owner ? eq(schema.tasks.assigneeId, owner) : undefined))
+        .innerJoin(schema.leads, eq(schema.tasks.leadId, schema.leads.id))
+        .where(and(eq(schema.leads.workspace, ctx.workspace), isNull(schema.tasks.completedAt), lt(schema.tasks.dueAt, new Date()), owner ? eq(schema.tasks.assigneeId, owner) : undefined))
         .orderBy(asc(schema.tasks.dueAt))
         .limit(25);
       return {
         user: ctx.user.name,
+        workspace: WORKSPACE_INFO[ctx.workspace].full,
         touches_done_today: done,
         due_today: queue.map((q) => ({
           prospect_id: q.prospect.id,
           name: fullName(q.prospect),
           company: q.prospect.company?.name,
           step: `${q.step.position + 1}/${q.totalSteps} ${q.step.name}`,
-          channel: q.step.channel,
+          email_done: Boolean(q.prospect.emailDoneAt),
+          linkedin_done: Boolean(q.prospect.linkedinDoneAt) || !q.step.linkedinBody,
+          linkedin_action: q.step.linkedinName,
+          linkedin_url: q.prospect.linkedinUrl,
           hiring_signal: q.prospect.hiringSignal?.role,
-          draft: q.draft ? { id: q.draft.id, status: q.draft.status } : null,
+          draft: q.draft ? { id: q.draft.id, status: q.draft.status, queued_for: q.draft.scheduledFor } : null,
           has_email: Boolean(q.prospect.email),
         })),
         replies_to_triage: replies.map((r) => ({ prospect_id: r.id, name: fullName(r), company: r.company?.name, reply: r.replySummary, url: link(`/prospects/${r.id}`) })),
@@ -91,12 +115,12 @@ export const TOOLS: Tool[] = [
   /* ------------------------------ ICP lists ------------------------------ */
   tool({
     name: "list_icp_lists",
-    description: "All ICP lists with their criteria, hiring signals and funnel stats (prospects, contacted, replied, converted, reply rate).",
+    description: "ICP lists in this workspace with their criteria, hiring signals and funnel stats (prospects, contacted, replied, converted, reply rate).",
     schema: z.object({}),
     annotations: READ,
-    run: async () => {
-      const lists = await db.query.icpLists.findMany({ with: { owner: { columns: { name: true } } }, orderBy: asc(schema.icpLists.createdAt) });
-      const stats = await IS.icpListStats();
+    run: async (ctx) => {
+      const lists = await db.query.icpLists.findMany({ where: eq(schema.icpLists.workspace, ctx.workspace), with: { owner: { columns: { name: true } } }, orderBy: asc(schema.icpLists.createdAt) });
+      const stats = await IS.icpListStats(undefined, ctx.workspace);
       return lists.map((l) => {
         const s = stats.find((x) => x.listId === l.id);
         return { id: l.id, name: l.name, owner: l.owner?.name, region: l.region, service_line: l.serviceLine, active: l.active, daily_limit: l.dailyLimit, auto_refill: l.autoRefill, criteria: l.criteria, stats: s ?? null, reply_rate_pct: s?.contacted ? Math.round((s.replied / s.contacted) * 100) : 0, url: link(`/icp/${l.id}`) };
@@ -137,7 +161,11 @@ export const TOOLS: Tool[] = [
     description: "Pull the next batch of new matching prospects from Apollo into an ICP list now (skips anyone already in the CRM; reveals emails with Apollo credits).",
     schema: z.object({ list_id: z.string().uuid(), count: z.number().int().min(1).max(200).optional() }),
     annotations: { ...WRITE, openWorldHint: true },
-    run: (ctx, a) => IS.refillList(ctx, a.list_id, a.count),
+    run: async (ctx, a) => {
+      const l = await db.query.icpLists.findFirst({ where: eq(schema.icpLists.id, a.list_id), columns: { workspace: true } });
+      if (!l || l.workspace !== ctx.workspace) throw new Error("ICP list not found in this workspace");
+      return IS.refillList(ctx, a.list_id, a.count);
+    },
   }),
 
   /* ------------------------------ Prospects ------------------------------ */
@@ -153,8 +181,8 @@ export const TOOLS: Tool[] = [
     }),
     annotations: READ,
     run: async (ctx, a) => {
-      const r = await IS.listProspects({ listId: a.list_id, status: a.status, q: a.query, ownerId: a.mine ? ctx.user.id : undefined, limit: a.limit });
-      return { total: r.total, prospects: r.rows.map((p) => ({ id: p.id, name: fullName(p), title: p.title, company: p.company, email: p.email, status: p.status, step_index: p.currentStep, next_due: p.nextDueAt, hiring_signal: p.hiringSignal, reply: p.replySummary, list: p.listName, owner: p.owner, lead_id: p.leadId })) };
+      const r = await IS.listProspects({ workspace: ctx.workspace, listId: a.list_id, status: a.status, q: a.query, ownerId: a.mine ? ctx.user.id : undefined, limit: a.limit });
+      return { total: r.total, prospects: r.rows.map((p) => ({ id: p.id, name: fullName(p), title: p.title, company: p.company, email: p.email, linkedin: p.linkedinUrl, status: p.status, step: p.currentStep + 1, email_done: Boolean(p.emailDoneAt), linkedin_done: Boolean(p.linkedinDoneAt), next_due: p.nextDueAt, hiring_signal: p.hiringSignal, reply: p.replySummary, list: p.listName, owner: p.owner, lead_id: p.leadId })) };
     },
   }),
   tool({
@@ -162,13 +190,19 @@ export const TOOLS: Tool[] = [
     description: "Full prospect record: contact details, hiring signal, sequence progress and every touch (emails sent, LinkedIn steps, replies).",
     schema: z.object({ prospect_id: z.string().uuid() }),
     annotations: READ,
-    run: async (_ctx, a) => {
+    run: async (ctx, a) => {
+      await prospectInWs(ctx, a.prospect_id);
       const p = await IS.getProspect(a.prospect_id);
       if (!p) throw new Error("Prospect not found");
       return {
         id: p.id, name: fullName(p), title: p.title, email: p.email, phone: p.phone, linkedin: p.linkedinUrl, company: p.company?.name,
         company_domain: p.company?.domain, status: p.status, hiring_signal: p.hiringSignal, list: p.icpList.name, owner: p.owner?.name,
-        sequence: p.steps.map((s, i) => ({ step: i + 1, day: s.dayOffset + 1, channel: s.channel, name: s.name, state: i < p.currentStep ? "done" : i === p.currentStep && p.status === "ACTIVE" ? "current" : "pending" })),
+        sequence: p.steps.map((s, i) => ({
+          step: i + 1, day: s.dayOffset + 1, name: s.name, linkedin_action: s.linkedinName,
+          state: i < p.currentStep ? "done" : i === p.currentStep && p.status === "ACTIVE" ? "current" : "pending",
+          ...(i === p.currentStep && p.status === "ACTIVE" ? { email_done: Boolean(p.emailDoneAt), linkedin_done: Boolean(p.linkedinDoneAt) || !s.linkedinBody, due: p.nextDueAt } : {}),
+        })),
+        after_last_step: "No reply 5 days after the closing step → Marketing list",
         touches: p.touches.map((t) => ({ at: t.createdAt, kind: t.kind, channel: t.channel, subject: t.subject, body: t.body, by: t.actor })),
         reply: p.replySummary, lead_id: p.leadId, url: link(`/prospects/${p.id}`),
       };
@@ -176,22 +210,13 @@ export const TOOLS: Tool[] = [
   }),
   tool({
     name: "complete_step",
-    description: "Mark the prospect's current sequence step as done (e.g. LinkedIn request sent, call made, or email sent manually) and schedule the next step.",
-    schema: z.object({ prospect_id: z.string().uuid(), note: z.string().optional() }),
+    description: "Mark one part of the prospect's current step as done: part=linkedin after the rep connected or messaged on LinkedIn, or part=email when the email was sent outside the CRM. Emails sent from the CRM are marked done automatically. The next step unlocks only when both parts are done (and becomes due on its day).",
+    schema: z.object({ prospect_id: z.string().uuid(), part: z.enum(["email", "linkedin"]), step: z.number().int().min(1).max(10).optional().describe("The step number (1-4) this is for, as shown by get_my_day; refused if the prospect has moved on"), note: z.string().max(1000).optional() }),
     annotations: WRITE,
     run: async (ctx, a) => {
-      await IS.markStepDone(ctx, a.prospect_id, a.note);
-      return { ok: true };
-    },
-  }),
-  tool({
-    name: "skip_step",
-    description: "Skip the prospect's current sequence step and move to the next one.",
-    schema: z.object({ prospect_id: z.string().uuid() }),
-    annotations: WRITE,
-    run: async (ctx, a) => {
-      await IS.skipStep(ctx, a.prospect_id);
-      return { ok: true };
+      await prospectInWs(ctx, a.prospect_id);
+      const r = await IS.markPartDone(ctx, a.prospect_id, a.part === "email" ? "EMAIL" : "LINKEDIN", a.note, a.step != null ? a.step - 1 : undefined);
+      return { ok: true, step_done: r.stepDone, next_step: r.nextStep != null ? r.nextStep + 1 : null, next_due: r.nextDueAt, all_steps_done: r.finished };
     },
   }),
   tool({
@@ -207,6 +232,7 @@ export const TOOLS: Tool[] = [
     }),
     annotations: WRITE,
     run: async (ctx, a) => {
+      await prospectInWs(ctx, a.prospect_id);
       const r = await IS.recordReply(ctx, a.prospect_id, { outcome: a.outcome, note: a.note, channel: a.channel, dealValue: a.deal_value_usd ?? null });
       return { ...r, lead_url: r.leadId ? link(`/leads/${r.leadId}`) : null };
     },
@@ -215,7 +241,7 @@ export const TOOLS: Tool[] = [
   /* ------------------------------ Email drafts ------------------------------ */
   tool({
     name: "list_email_drafts",
-    description: "Outreach emails waiting to be sent: DRAFT (needs approval), APPROVED (queued for the sending window) or FAILED.",
+    description: "Outreach emails in this workspace waiting to be sent: DRAFT (needs approval), APPROVED (approved or in the Send all queue) or FAILED.",
     schema: z.object({ status: z.enum(["DRAFT", "APPROVED", "FAILED"]).default("DRAFT"), mine: z.boolean().default(true), limit: z.number().int().min(1).max(100).default(50) }),
     annotations: READ,
     run: async (ctx, a) => {
@@ -224,10 +250,10 @@ export const TOOLS: Tool[] = [
         .from(schema.outbox)
         .innerJoin(schema.prospects, eq(schema.outbox.prospectId, schema.prospects.id))
         .leftJoin(schema.companies, eq(schema.prospects.companyId, schema.companies.id))
-        .where(and(eq(schema.outbox.status, a.status), a.mine ? eq(schema.prospects.ownerId, ctx.user.id) : undefined))
+        .where(and(eq(schema.prospects.workspace, ctx.workspace), eq(schema.outbox.status, a.status), a.mine ? eq(schema.prospects.ownerId, ctx.user.id) : undefined))
         .orderBy(asc(schema.outbox.createdAt))
         .limit(a.limit);
-      return rows.map(({ o, p, c }) => ({ draft_id: o.id, prospect_id: p.id, to: `${fullName(p)} <${o.toEmail}>`, company: c, hiring_signal: p.hiringSignal?.role, step: o.stepPosition + 1, subject: o.subject, body: o.body, error: o.error }));
+      return rows.map(({ o, p, c }) => ({ draft_id: o.id, prospect_id: p.id, to: `${fullName(p)} <${o.toEmail}>`, company: c, hiring_signal: p.hiringSignal?.role, step: o.stepPosition + 1, subject: o.subject, body: o.body, queued_for: o.scheduledFor, error: o.error }));
     },
   }),
   tool({
@@ -246,7 +272,7 @@ export const TOOLS: Tool[] = [
   }),
   tool({
     name: "approve_email_drafts",
-    description: "Approve drafts so they are SENT to the prospects from the rep's own Gmail/Outlook during the sending window. This emails real people: confirm with the user first unless they asked you to send.",
+    description: "Approve drafts so they are SENT to the prospects from the rep's own Gmail/Outlook during the sending window, one at a time at least 7 minutes apart (never in bursts) and within the daily cap. This emails real people: confirm with the user first unless they asked you to send.",
     schema: z.object({ draft_ids: z.array(z.string().uuid()).min(1).max(100) }),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true, title: "Approve & send emails" },
     run: async (ctx, a) => {
@@ -256,7 +282,7 @@ export const TOOLS: Tool[] = [
         .where(and(inArray(schema.outbox.id, a.draft_ids), inArray(schema.outbox.status, ["DRAFT", "FAILED"])))
         .returning({ id: schema.outbox.id });
       await audit(ctx, "outbox.approve", "outbox", a.draft_ids.join(","), { count: res.length });
-      return { approved: res.length, note: "They will be sent from the rep's mailbox within its sending window and daily cap." };
+      return { approved: res.length, note: "They go out from the rep's mailbox one at a time, at least 7 minutes apart, within the sending window and daily cap." };
     },
   }),
 
@@ -266,14 +292,15 @@ export const TOOLS: Tool[] = [
     description: "Search leads/deals in the sales pipeline.",
     schema: z.object({ query: z.string().optional(), stage: z.union([stageE, z.literal("OPEN")]).optional(), mine: z.boolean().default(false), limit: z.number().int().min(1).max(100).default(25) }),
     annotations: READ,
-    run: (ctx, a) => LS.searchLeads({ q: a.query, stage: a.stage, ownerId: a.mine ? ctx.user.id : undefined, limit: a.limit }),
+    run: (ctx, a) => LS.searchLeads({ workspace: ctx.workspace, q: a.query, stage: a.stage, ownerId: a.mine ? ctx.user.id : undefined, limit: a.limit }),
   }),
   tool({
     name: "get_lead",
     description: "Full lead: contact, company, stage, value, activity timeline and follow-ups.",
     schema: z.object({ lead_id: z.string().uuid() }),
     annotations: READ,
-    run: async (_ctx, a) => {
+    run: async (ctx, a) => {
+      await leadInWs(ctx, a.lead_id);
       const l = await db.query.leads.findFirst({
         where: eq(schema.leads.id, a.lead_id),
         with: { company: true, owner: { columns: { name: true } }, activities: { orderBy: desc(schema.activities.createdAt), limit: 50 }, tasks: { orderBy: asc(schema.tasks.dueAt) } },
@@ -306,6 +333,7 @@ export const TOOLS: Tool[] = [
         companyId = ex?.id ?? (await db.insert(schema.companies).values({ name: a.company }).returning({ id: schema.companies.id }))[0].id;
       }
       const [l] = await db.insert(schema.leads).values({
+        workspace: ctx.workspace,
         firstName: a.first_name, lastName: a.last_name, email: a.email?.toLowerCase(), title: a.title, companyId, region: a.region,
         serviceLine: a.service_line, stage: a.stage, source: a.source, dealValue: a.deal_value_usd, hiringFor: a.hiring_for,
         ownerId: (await userByEmail(a.owner_email)) ?? ctx.user.id,
@@ -321,6 +349,7 @@ export const TOOLS: Tool[] = [
     schema: z.object({ lead_id: z.string().uuid(), stage: stageE, lost_reason: z.string().optional() }),
     annotations: WRITE,
     run: async (ctx, a) => {
+      await leadInWs(ctx, a.lead_id);
       await LS.moveLeadStage(ctx, a.lead_id, a.stage, a.lost_reason);
       return { ok: true };
     },
@@ -331,6 +360,7 @@ export const TOOLS: Tool[] = [
     schema: z.object({ lead_id: z.string().uuid(), type: z.enum(["NOTE", "CALL", "EMAIL", "MEETING"]), body: z.string().min(1) }),
     annotations: WRITE,
     run: async (ctx, a) => {
+      await leadInWs(ctx, a.lead_id);
       await LS.logLeadActivity(ctx, a.lead_id, a.type, a.body);
       await audit(ctx, "lead.log_activity", "lead", a.lead_id, { type: a.type });
       return { ok: true };
@@ -342,6 +372,7 @@ export const TOOLS: Tool[] = [
     schema: z.object({ lead_id: z.string().uuid(), title: z.string().min(1), due_at: z.string().describe("ISO 8601 date-time"), assignee_email: z.string().email().optional() }),
     annotations: WRITE,
     run: async (ctx, a) => {
+      await leadInWs(ctx, a.lead_id);
       const due = new Date(a.due_at);
       if (Number.isNaN(due.getTime())) throw new Error("due_at must be an ISO date-time");
       const t = await LS.addLeadTask(ctx, a.lead_id, a.title, due, await userByEmail(a.assignee_email));
@@ -365,29 +396,45 @@ export const TOOLS: Tool[] = [
     description: "Pipeline by stage with values, open and weighted pipeline, deals with no next step, overdue follow-ups.",
     schema: z.object({ mine: z.boolean().default(false) }),
     annotations: READ,
-    run: (ctx, a) => LS.pipelineSummary(a.mine ? ctx.user.id : undefined),
+    run: (ctx, a) => LS.pipelineSummary(ctx.workspace, a.mine ? ctx.user.id : undefined),
   }),
   tool({
     name: "outreach_stats",
     description: "Inside-sales performance: touches in the last 7 days, reply rate, conversions, and results per ICP list.",
     schema: z.object({ mine: z.boolean().default(false) }),
     annotations: READ,
-    run: (ctx, a) => IS.outreachStats(a.mine ? ctx.user.id : undefined),
+    run: (ctx, a) => IS.outreachStats(ctx.workspace, a.mine ? ctx.user.id : undefined),
   }),
 ];
 
+const WS_PROP = {
+  type: "string",
+  enum: ["SOFTWARE", "GAMING"],
+  description: "Workspace: SOFTWARE (FiftyFive Software Engineering) or GAMING (FiftyFive Gaming). Default: the person's main workspace.",
+};
+
 export function toolList() {
-  return TOOLS.map((t) => ({
-    name: t.name,
-    description: t.description,
-    inputSchema: zodToJsonSchema(t.schema, { target: "jsonSchema7", $refStrategy: "none" }) as Record<string, unknown>,
-    annotations: t.annotations,
-  }));
+  return TOOLS.map((t) => {
+    const schema = zodToJsonSchema(t.schema, { target: "jsonSchema7", $refStrategy: "none" }) as { properties?: Record<string, unknown> } & Record<string, unknown>;
+    return { name: t.name, description: t.description, inputSchema: { ...schema, properties: { ...(schema.properties ?? {}), workspace: WS_PROP } }, annotations: t.annotations };
+  });
 }
 
-export async function callTool(ctx: Ctx, name: string, args: unknown) {
+/**
+ * Runs a tool as the signed-in person. An optional `workspace` argument picks the workspace for this call;
+ * it must be one the person can use.
+ */
+export async function callTool(ctx: Ctx, name: string, args: unknown, allowed: Workspace[] = ctx.allowedWorkspaces ?? [ctx.workspace]) {
   const t = TOOLS.find((x) => x.name === name);
   if (!t) throw new Error(`Unknown tool: ${name}`);
+  ctx = { ...ctx, allowedWorkspaces: allowed };
+  const { workspace, ...rest } = (args && typeof args === "object" ? args : {}) as Record<string, unknown> & { workspace?: unknown };
+  if (workspace !== undefined) {
+    if (workspace !== "SOFTWARE" && workspace !== "GAMING") throw new Error('workspace must be "SOFTWARE" or "GAMING"');
+    if (!allowed.includes(workspace)) throw new Error(`You don't have access to the ${WORKSPACE_INFO[workspace].name} workspace`);
+    ctx = { ...ctx, workspace };
+  }
+  args = rest;
   const parsed = t.schema.safeParse(args ?? {});
   if (!parsed.success) throw new Error(`Invalid arguments: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
   const result = await t.run(ctx, parsed.data);

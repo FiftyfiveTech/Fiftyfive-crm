@@ -10,9 +10,9 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 120;
 
 const SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const INSTRUCTIONS = `FiftyFive CRM: inside-sales and pipeline for FiftyFive Technologies (engineering teams from India).
-Flow: ICP lists (Apollo criteria + hiring signals) → prospects in a 6-step outreach sequence (email + LinkedIn) → replies → leads in the pipeline.
-Start with get_my_day. Emails are sent from the rep's own Gmail/Outlook only after approve_email_drafts; confirm with the user before approving unless they asked you to send. LinkedIn steps are manual: give the rep the message and use complete_step when they confirm it was sent. Use record_reply to convert interested prospects into leads. There are no delete tools.`;
+const INSTRUCTIONS = `FiftyFive CRM: inside-sales and pipeline for FiftyFive Technologies. Two workspaces with separate data: SOFTWARE (FiftyFive Software Engineering, engineering teams from India) and GAMING (FiftyFive Game Studio). Every tool takes an optional "workspace"; the default is the one the person last used.
+Flow: ICP lists (Apollo criteria + hiring signals) → prospects in a 4-step sequence (day 0, 4, 9, 14), each step an email + a LinkedIn action → no reply 5 days after the last step moves them to the Marketing list → replies become leads in the pipeline.
+Start with get_my_day. Emails are sent from the rep's own Gmail/Outlook only after approve_email_drafts (spaced at least 7 minutes apart); confirm with the user before approving unless they asked you to send. LinkedIn parts are manual: give the rep the message and use complete_step (part "linkedin", with the step number) when they confirm. The next step opens only when both parts are done. Use record_reply to convert interested prospects into leads. There are no delete tools.`;
 
 type RpcReq = { jsonrpc: "2.0"; id?: string | number | null; method: string; params?: Record<string, unknown> };
 
@@ -37,7 +37,8 @@ export async function POST(req: Request) {
   } catch {
     return NextResponse.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, { status: 400 });
   }
-  const ctx = { user, actor: "CLAUDE" as const };
+  const { workspaces, ...who } = user;
+  const ctx = { user: who, actor: "CLAUDE" as const, workspace: workspaces[0] ?? ("SOFTWARE" as const) };
 
   async function handle(m: RpcReq) {
     const reply = (result: unknown) => ({ jsonrpc: "2.0", id: m.id ?? null, result });
@@ -59,7 +60,7 @@ export async function POST(req: Request) {
       case "tools/call": {
         const name = String(m.params?.name ?? "");
         try {
-          const result = await callTool(ctx, name, m.params?.arguments);
+          const result = await callTool(ctx, name, m.params?.arguments, workspaces);
           return reply({ content: [{ type: "text", text: JSON.stringify(result, null, 1) }] });
         } catch (e) {
           return reply({ isError: true, content: [{ type: "text", text: (e as Error).message }] });

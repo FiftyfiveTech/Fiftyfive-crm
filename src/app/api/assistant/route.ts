@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import { z } from "zod";
-import { authOptions } from "@/lib/auth";
+import { currentUser } from "@/lib/auth";
 import { assistantError, runAssistant } from "@/lib/assistant";
 import { checkAllowance } from "@/lib/ai-usage";
 import { acquireSlot } from "@/lib/assistant-load";
@@ -14,8 +13,9 @@ const body = z.object({
 });
 
 export async function POST(req: Request) {
-  const session = await getServerSession(authOptions);
-  if (!session?.user?.id) return NextResponse.json({ error: "Please sign in again." }, { status: 401 });
+  const me = await currentUser();
+  if (!me) return NextResponse.json({ error: "Please sign in again." }, { status: 401 });
+  const session = { user: { id: me.id, name: me.name, email: me.email, role: me.role } };
   if (!process.env.ANTHROPIC_API_KEY) {
     return NextResponse.json({ error: "Claude isn't set up yet: add ANTHROPIC_API_KEY on the server." }, { status: 503 });
   }
@@ -28,7 +28,7 @@ export async function POST(req: Request) {
   const slot = await acquireSlot(session.user.id);
   if (!slot.ok) return NextResponse.json({ error: slot.reason }, { status: slot.status });
   try {
-    const out = await runAssistant({ user: session.user, actor: "CLAUDE" }, parsed.data.messages);
+    const out = await runAssistant({ user: session.user, actor: "CLAUDE", workspace: me.workspace, allowedWorkspaces: me.workspaces }, parsed.data.messages);
     return NextResponse.json(out);
   } catch (e) {
     console.error("assistant error", e);

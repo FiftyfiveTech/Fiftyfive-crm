@@ -13,12 +13,16 @@ import { OPEN_STAGES, REGIONS, SERVICE_LINES, SOURCES, STAGES, formatUSD, stageP
 
 export default async function DashboardPage({ searchParams }: { searchParams: Record<string, string | string[] | undefined> }) {
   const me = await requireUser();
-  const f = filtersFromParams(searchParams, me.id);
+  const f = filtersFromParams(searchParams, me.id, me.workspace);
   const [outreach, stats, users, [{ overdue }]] = await Promise.all([
-    outreachStats(f.owner),
-    dashboardStats({ region: f.region, service: f.service, owner: f.owner }),
+    outreachStats(me.workspace, f.owner),
+    dashboardStats({ workspace: me.workspace, region: f.region, service: f.service, owner: f.owner }),
     listUsers(),
-    db.select({ overdue: count() }).from(schema.tasks).where(and(isNull(schema.tasks.completedAt), lt(schema.tasks.dueAt, new Date()))),
+    db
+      .select({ overdue: count() })
+      .from(schema.tasks)
+      .innerJoin(schema.leads, eq(schema.tasks.leadId, schema.leads.id))
+      .where(and(eq(schema.leads.workspace, me.workspace), isNull(schema.tasks.completedAt), lt(schema.tasks.dueAt, new Date()))),
   ]);
 
   const stageMap = new Map(stats.byStage.map((s) => [s.stage, s]));

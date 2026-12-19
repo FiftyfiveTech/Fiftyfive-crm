@@ -6,10 +6,11 @@ const one = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v) 
 const oneOf = <T extends string>(v: string | undefined, allowed: readonly T[]) =>
   v && (allowed as readonly string[]).includes(v) ? (v as T) : undefined;
 
-export function filtersFromParams(sp: SP, meId: string): LeadFilters {
+export function filtersFromParams(sp: SP, meId: string, workspace: LeadFilters["workspace"]): LeadFilters {
   const stage = one(sp.stage);
   const owner = one(sp.owner);
   return {
+    workspace,
     q: one(sp.q),
     stage: stage === "OPEN" ? "OPEN" : oneOf(stage, schema.stageEnum.enumValues),
     region: oneOf(one(sp.region), schema.regionEnum.enumValues),

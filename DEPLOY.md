@@ -112,7 +112,9 @@ The database must be Postgres 13 or later, reachable from the cluster. If it req
 
 ```bash
 npm ci && npm run typecheck && npm run build
-npm run test:engine && npm run test:assistant     # against a DISPOSABLE database — they truncate tables
+# against a DISPOSABLE database (they truncate tables), in this order:
+npm run test:engine && npm run test:send && npm run test:team
+SKIP_INBOUND=1 npm run test:engine && npm run test:assistant
 npm run db:migrate                                 # Vercel only: Docker and Kubeship images migrate on start
 ```
 

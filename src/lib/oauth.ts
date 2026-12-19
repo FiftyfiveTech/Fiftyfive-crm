@@ -90,7 +90,9 @@ export async function userForAccessToken(token: string) {
     where: and(eq(schema.oauthTokens.accessHash, sha256(token)), isNull(schema.oauthTokens.revokedAt), gt(schema.oauthTokens.accessExpiresAt, new Date())),
   });
   if (!row) return null;
-  const user = await db.query.users.findFirst({ where: eq(schema.users.id, row.userId), columns: { id: true, name: true, email: true, role: true } });
-  if (user) await db.update(schema.oauthTokens).set({ lastUsedAt: new Date() }).where(eq(schema.oauthTokens.id, row.id));
-  return user ?? null;
+  const user = await db.query.users.findFirst({ where: eq(schema.users.id, row.userId), columns: { id: true, name: true, email: true, role: true, workspaces: true, status: true } });
+  if (!user || user.status !== "ACTIVE") return null;
+  await db.update(schema.oauthTokens).set({ lastUsedAt: new Date() }).where(eq(schema.oauthTokens.id, row.id));
+  const { status: _s, ...rest } = user;
+  return { ...rest, workspaces: user.role === "ADMIN" ? (["SOFTWARE", "GAMING"] as const).slice() : user.workspaces };
 }

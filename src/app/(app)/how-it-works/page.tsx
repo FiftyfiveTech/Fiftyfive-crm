@@ -10,18 +10,20 @@ const STEPS: { title: string; points: [Who, string][] }[] = [
   {
     title: "ICP list + hiring signals",
     points: [
-      ["Automatic", "Apollo search by title, location, size and industry"],
+      ["Rep", "Describe the ICP to Claude, or pick the filters yourself"],
       ["Automatic", "Only companies with matching open job posts"],
+      ["Automatic", "Only people with a verified email and a LinkedIn profile"],
       ["Automatic", "Refills every weekday morning"],
     ],
   },
   {
-    title: "Daily outreach",
+    title: "4-step outreach",
     points: [
-      ["Automatic", "Emails drafted with the role they're hiring for"],
-      ["Rep", "Rep reviews and approves (or turns on auto-send)"],
-      ["Automatic", "Sent from the rep's Gmail or Outlook, follow-ups in the same thread"],
-      ["Rep", "LinkedIn steps are one-click tasks"],
+      ["Automatic", "Step 1 day 0, follow-ups day 4 and 9, closing day 14: each step is email + LinkedIn"],
+      ["Rep", "Send now, Send all (spaced 7–10 min apart), or Write with Claude"],
+      ["Automatic", "Email part marked done when sent; follow-ups in the same thread"],
+      ["Rep", "Open the LinkedIn profile, connect or message, mark done"],
+      ["Automatic", "No reply 5 days after closing: Marketing list"],
     ],
   },
   {
@@ -54,7 +56,9 @@ const STEPS: { title: string; points: [Who, string][] }[] = [
 const AUTOMATIC = [
   "Daily refill of each ICP list from Apollo (from 7am, weekdays)",
   "Email drafts prepared for every due step",
-  "Approved emails sent within each rep's sending window and daily cap (Mon–Fri)",
+  "Queued emails (Send all) sent one at a time, 7–10 minutes apart, within the daily cap",
+  "Approved emails sent within each rep's sending window and daily cap (Mon–Fri), at least 7 minutes apart",
+  "People with no reply 5 days after the closing step moved to the Marketing list",
   'Replies, bounces and "remove me" requests detected in Gmail/Outlook threads',
   "55talent.com notification emails turned into leads, with a 1-hour reply follow-up",
   '"Not now" prospects brought back after 60 days',
@@ -64,7 +68,7 @@ const link = "font-medium text-brand-500 hover:underline";
 
 export default async function HowItWorksPage() {
   const user = await requireUser();
-  const { today } = await myWorkCounts(user.id);
+  const { today } = await myWorkCounts(user.id, user.workspace);
 
   return (
     <div className="mx-auto max-w-[1320px] space-y-5">

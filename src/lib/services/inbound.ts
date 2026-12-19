@@ -12,7 +12,7 @@ async function pickOwner(src: InboundSource): Promise<string | null> {
   if (src.ownerId) return src.ownerId;
   // Round-robin: the rep with the fewest inbound leads in the last 30 days
   const rows = await db
-    .select({ id: users.id, n: sql<number>`(select count(*) from ${leads} l where l.owner_id = ${users.id} and l.source = 'INBOUND' and l.created_at > now() - interval '30 days')::int` })
+    .select({ id: users.id, n: sql<number>`(select count(*) from ${leads} l where l.owner_id = "users"."id" and l.source = 'INBOUND' and l.created_at > now() - interval '30 days')::int` })
     .from(users)
     .orderBy(asc(sql`2`), asc(users.createdAt));
   return rows[0]?.id ?? null;

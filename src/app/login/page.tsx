@@ -36,7 +36,7 @@ function LoginForm() {
       redirect: false,
     });
     setPending(false);
-    if (res?.error) return setError("Wrong email or password.");
+    if (res?.error) return setError("Wrong email or password, or the account is deactivated.");
     router.push(safeCallback(params.get("callbackUrl")));
     router.refresh();
   }
@@ -47,6 +47,7 @@ function LoginForm() {
         <div className="text-lg font-semibold">FiftyFive CRM</div>
         <p className="text-sm text-slate-500">Sign in to manage leads</p>
       </div>
+      {params.get("deactivated") && <p className="rounded-lg bg-amber-50 p-2 text-sm text-amber-800" role="alert">Your account has been deactivated. Ask an admin if you need access.</p>}
       <div>
         <label className="label" htmlFor="email">Email</label>
         <input id="email" name="email" type="email" required className="input" autoComplete="email" />

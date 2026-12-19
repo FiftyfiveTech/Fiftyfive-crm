@@ -9,7 +9,7 @@ import { fullName } from "@/lib/constants";
 export default async function FollowUpsPage({ searchParams }: { searchParams: { scope?: string } }) {
   const me = await requireUser();
   const everyone = searchParams.scope === "all";
-  const [tasks, stale] = await Promise.all([openTasks(everyone ? undefined : me.id), leadsWithoutNextStep(everyone ? undefined : me.id)]);
+  const [tasks, stale] = await Promise.all([openTasks(me.workspace, everyone ? undefined : me.id), leadsWithoutNextStep(me.workspace, everyone ? undefined : me.id)]);
 
   const groups = [
     { key: "overdue", label: "Overdue", items: tasks.filter((t) => isPast(t.dueAt) && !isToday(t.dueAt)), tone: "text-red-700" },

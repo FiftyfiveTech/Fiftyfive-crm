@@ -18,7 +18,7 @@ const ACTIVITY_DOT: Record<string, string> = {
 export default async function LeadPage({ params }: { params: { id: string } }) {
   const me = await requireUser();
   const [lead, users] = await Promise.all([getLead(params.id), listUsers()]);
-  if (!lead) notFound();
+  if (!lead || lead.workspace !== me.workspace) notFound();
   const canDelete = me.role === "ADMIN" || lead.ownerId === me.id;
   const canEmail = me.role === "ADMIN" || !lead.ownerId || lead.ownerId === me.id;
   const [mailbox, profile] = await Promise.all([

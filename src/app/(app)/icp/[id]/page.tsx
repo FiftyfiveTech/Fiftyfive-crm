@@ -8,16 +8,21 @@ import { icpListStats, listProspects, stepsFor } from "@/lib/services/inside-sal
 import { PageHeader } from "@/components/ui";
 import { ProspectTable } from "@/components/ProspectTable";
 import { IcpControls } from "@/components/IcpControls";
+import { UploadProspects } from "@/components/UploadProspects";
 import { regionLabel, serviceLabel, EMPLOYEE_RANGES } from "@/lib/constants";
 
 export default async function IcpDetail({ params, searchParams }: { params: { id: string }; searchParams: { imported?: string; skipped?: string; unverified?: string; nolinkedin?: string } }) {
-  await requireUser();
+  const me = await requireUser();
   const list = await db.query.icpLists.findFirst({ where: eq(schema.icpLists.id, params.id), with: { owner: { columns: { name: true } } } });
-  if (!list) notFound();
-  const [{ rows, total }, [stats], steps] = await Promise.all([listProspects({ listId: list.id, limit: 200 }), icpListStats(list.id), stepsFor(list.sequenceId)]);
-  const s = stats ?? { total: 0, contacted: 0, replied: 0, converted: 0, active: 0, bounced: 0 };
+  if (!list || list.workspace !== me.workspace) notFound();
+  const [{ rows, total }, [stats], steps] = await Promise.all([listProspects({ workspace: me.workspace, listId: list.id, limit: 200 }), icpListStats(list.id), stepsFor(list.sequenceId, list.workspace)]);
+  const s = stats ?? { total: 0, contacted: 0, replied: 0, converted: 0, active: 0, marketing: 0, bounced: 0 };
   const c = list.criteria;
-  const atStep = steps.map((st, i) => ({ name: st.name, n: rows.filter((r) => r.status === "ACTIVE" && r.currentStep === i).length }));
+  const atStep = [
+    ...steps.map((st, i) => ({ name: `Step ${i + 1}: ${st.name}`, n: rows.filter((r) => r.status === "ACTIVE" && r.currentStep === i).length })),
+    { name: "Waiting for reply", n: rows.filter((r) => r.status === "FINISHED").length },
+    { name: "Step 5: Marketing list", n: rows.filter((r) => r.status === "MARKETING").length },
+  ];
   const max = Math.max(1, ...atStep.map((x) => x.n));
 
   return (
@@ -26,7 +31,12 @@ export default async function IcpDetail({ params, searchParams }: { params: { id
       <PageHeader
         title={list.name}
         subtitle={`${serviceLabel(list.serviceLine)} · ${regionLabel(list.region)} · ${list.owner?.name ?? "Unassigned"} · ${list.dailyLimit}/day${list.lastRefillAt ? ` · refilled ${formatDistanceToNow(list.lastRefillAt, { addSuffix: true })}` : ""}`}
-        actions={<IcpControls listId={list.id} active={list.active} autoRefill={list.autoRefill} dailyLimit={list.dailyLimit} />}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <UploadProspects lists={[{ id: list.id, name: list.name }]} defaultListId={list.id} />
+            <IcpControls listId={list.id} active={list.active} autoRefill={list.autoRefill} dailyLimit={list.dailyLimit} />
+          </div>
+        }
       />
       {searchParams.imported && (
         <div className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">
@@ -57,7 +67,7 @@ export default async function IcpDetail({ params, searchParams }: { params: { id
           </dl>
         </div>
         <div className="card p-4">
-          <h2 className="mb-2 text-sm font-semibold">Where active prospects are</h2>
+          <h2 className="mb-2 text-sm font-semibold">Where prospects are</h2>
           {atStep.map((x) => (
             <div key={x.name} className="my-1.5 grid grid-cols-[9rem,1fr,2rem] items-center gap-2 text-xs">
               <span className="truncate">{x.name}</span>

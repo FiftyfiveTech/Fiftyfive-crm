@@ -36,6 +36,20 @@
       "when": 1797412393181,
       "tag": "0004_ai_usage",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797668981234,
+      "tag": "0005_v2_workspaces_4step",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797668993962,
+      "tag": "0006_per_run_default",
+      "breakpoints": true
     }
   ]
 }

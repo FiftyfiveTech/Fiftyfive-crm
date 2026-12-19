@@ -1,6 +1,6 @@
-import { and, desc, eq, ilike, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, ilike, isNull, or, sql, type SQL } from "drizzle-orm";
 import { db, schema } from "@/db";
-import type { ActivityType, Stage } from "@/db/schema";
+import type { ActivityType, Stage, Workspace } from "@/db/schema";
 import { stageLabel, OPEN_STAGES, stageProbability } from "@/lib/constants";
 import { audit, ServiceError, type Ctx } from "./context";
 
@@ -46,8 +46,8 @@ export async function completeLeadTask(ctx: Ctx, taskId: string) {
   return task;
 }
 
-export async function searchLeads(opts: { q?: string; stage?: Stage | "OPEN"; ownerId?: string; limit?: number }) {
-  const conds = [];
+export async function searchLeads(opts: { workspace: Workspace; q?: string; stage?: Stage | "OPEN"; ownerId?: string; limit?: number }) {
+  const conds: (SQL | undefined)[] = [eq(leads.workspace, opts.workspace)];
   if (opts.q) {
     const like = `%${opts.q}%`;
     conds.push(or(ilike(leads.firstName, like), ilike(leads.lastName, like), ilike(leads.email, like), ilike(companies.name, like)));
@@ -67,7 +67,7 @@ export async function searchLeads(opts: { q?: string; stage?: Stage | "OPEN"; ow
       serviceLine: leads.serviceLine,
       dealValue: leads.dealValue,
       owner: users.name,
-      nextFollowUp: sql<Date | null>`(select min(${tasks.dueAt}) from ${tasks} where ${tasks.leadId} = ${leads.id} and ${tasks.completedAt} is null)`,
+      nextFollowUp: sql<Date | null>`(select min(${tasks.dueAt}) from ${tasks} where ${tasks.leadId} = "leads"."id" and ${tasks.completedAt} is null)`,
     })
     .from(leads)
     .leftJoin(companies, eq(leads.companyId, companies.id))
@@ -77,11 +77,11 @@ export async function searchLeads(opts: { q?: string; stage?: Stage | "OPEN"; ow
     .limit(Math.min(opts.limit ?? 25, 100));
 }
 
-export async function pipelineSummary(ownerId?: string) {
+export async function pipelineSummary(workspace: Workspace, ownerId?: string) {
   const rows = await db
     .select({ stage: leads.stage, n: sql<number>`count(*)::int`, value: sql<number>`coalesce(sum(${leads.dealValue}),0)::int` })
     .from(leads)
-    .where(ownerId ? eq(leads.ownerId, ownerId) : undefined)
+    .where(and(eq(leads.workspace, workspace), ownerId ? eq(leads.ownerId, ownerId) : undefined))
     .groupBy(leads.stage);
   const open = rows.filter((r) => OPEN_STAGES.includes(r.stage));
   const stuck = await db
@@ -90,8 +90,9 @@ export async function pipelineSummary(ownerId?: string) {
     .leftJoin(companies, eq(leads.companyId, companies.id))
     .where(
       and(
+        eq(leads.workspace, workspace),
         sql`${leads.stage} NOT IN ('WON','LOST','NEW')`,
-        sql`not exists (select 1 from ${tasks} where ${tasks.leadId} = ${leads.id} and ${tasks.completedAt} is null)`,
+        sql`not exists (select 1 from ${tasks} where ${tasks.leadId} = "leads"."id" and ${tasks.completedAt} is null)`,
         ownerId ? eq(leads.ownerId, ownerId) : undefined
       )
     )
@@ -99,7 +100,8 @@ export async function pipelineSummary(ownerId?: string) {
   const overdue = await db
     .select({ n: sql<number>`count(*)::int` })
     .from(tasks)
-    .where(and(isNull(tasks.completedAt), sql`${tasks.dueAt} < now()`, ownerId ? eq(tasks.assigneeId, ownerId) : undefined));
+    .innerJoin(leads, eq(tasks.leadId, leads.id))
+    .where(and(eq(leads.workspace, workspace), isNull(tasks.completedAt), sql`${tasks.dueAt} < now()`, ownerId ? eq(tasks.assigneeId, ownerId) : undefined));
   return {
     byStage: rows.map((r) => ({ stage: stageLabel(r.stage), deals: r.n, value: r.value })),
     openPipeline: open.reduce((a, r) => a + r.value, 0),

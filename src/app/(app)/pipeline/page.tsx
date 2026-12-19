@@ -8,7 +8,7 @@ import { OPEN_STAGES, formatUSD, stageProbability } from "@/lib/constants";
 
 export default async function PipelinePage({ searchParams }: { searchParams: Record<string, string | string[] | undefined> }) {
   const me = await requireUser();
-  const { stage: _ignored, ...filters } = filtersFromParams(searchParams, me.id);
+  const { stage: _ignored, ...filters } = filtersFromParams(searchParams, me.id, me.workspace);
   const [leads, users] = await Promise.all([boardLeads(filters), listUsers()]);
   const open = leads.filter((l) => OPEN_STAGES.includes(l.stage));
   const openValue = open.reduce((a, l) => a + (l.dealValue ?? 0), 0);

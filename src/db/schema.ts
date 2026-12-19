@@ -11,9 +11,13 @@ import {
   index,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
-import { relations } from "drizzle-orm";
+import { relations, sql } from "drizzle-orm";
 
 export const roleEnum = pgEnum("role", ["ADMIN", "REP"]);
+
+/** Separate business areas with their own lists, prospects, leads, pipeline and sequence wording. */
+export const workspaceEnum = pgEnum("workspace", ["SOFTWARE", "GAMING"]);
+export const WORKSPACES = workspaceEnum.enumValues;
 
 export const regionEnum = pgEnum("region", [
   "MIDDLE_EAST",
@@ -70,6 +74,10 @@ export const users = pgTable("users", {
   email: text("email").notNull().unique(),
   passwordHash: text("password_hash").notNull(),
   role: roleEnum("role").notNull().default("REP"),
+  /** Workspaces this person can use (admins: all) */
+  workspaces: workspaceEnum("workspaces").array().notNull().default(sql`ARRAY['SOFTWARE']::workspace[]`),
+  /** ACTIVE | DEACTIVATED — deactivated people can't sign in; their history stays */
+  status: text("status").notNull().default("ACTIVE"),
   /** Appended to outreach emails as {{signature}} */
   signature: text("signature"),
   timezone: text("timezone").notNull().default("Asia/Dubai"),
@@ -100,6 +108,7 @@ export const leads = pgTable(
   "leads",
   {
     id: uuid("id").primaryKey().defaultRandom(),
+    workspace: workspaceEnum("workspace").notNull().default("SOFTWARE"),
     firstName: text("first_name").notNull(),
     lastName: text("last_name"),
     title: text("title"),
@@ -126,6 +135,7 @@ export const leads = pgTable(
   },
   (t) => ({
     stageIdx: index("leads_stage_idx").on(t.stage),
+    wsIdx: index("leads_workspace_idx").on(t.workspace),
     ownerIdx: index("leads_owner_idx").on(t.ownerId),
     regionIdx: index("leads_region_idx").on(t.region),
     emailIdx: index("leads_email_idx").on(t.email),
@@ -215,7 +225,8 @@ export const prospectStatusEnum = pgEnum("prospect_status", [
   "CONVERTED", // became a lead
   "SNOOZED", // "not now" — re-enters the sequence later
   "NOT_INTERESTED",
-  "FINISHED", // sequence ended with no reply
+  "FINISHED", // all steps done; waiting a few days for a reply before the Marketing list
+  "MARKETING", // no reply after the closing step: kept for future campaigns
   "BOUNCED",
   "UNSUBSCRIBED",
 ]);
@@ -242,6 +253,7 @@ export type HiringSignal = { role: string; openJobs?: number; postedAt?: string;
 
 export const sequences = pgTable("sequences", {
   id: uuid("id").primaryKey().defaultRandom(),
+  workspace: workspaceEnum("workspace").notNull().default("SOFTWARE"),
   name: text("name").notNull(),
   isDefault: boolean("is_default").notNull().default(false),
   ...timestamps,
@@ -260,12 +272,16 @@ export const sequenceSteps = pgTable(
     body: text("body").notNull(),
     /** Email follow-ups are sent as replies in the first email's thread */
     replyInThread: boolean("reply_in_thread").notNull().default(true),
+    /** Each step pairs the email with a LinkedIn action (connect / message). Null = email only. */
+    linkedinName: text("linkedin_name"),
+    linkedinBody: text("linkedin_body"),
   },
   (t) => ({ seqPos: uniqueIndex("sequence_steps_pos_idx").on(t.sequenceId, t.position) })
 );
 
 export const icpLists = pgTable("icp_lists", {
   id: uuid("id").primaryKey().defaultRandom(),
+  workspace: workspaceEnum("workspace").notNull().default("SOFTWARE"),
   name: text("name").notNull(),
   ownerId: uuid("owner_id").references(() => users.id, { onDelete: "set null" }),
   region: regionEnum("region").notNull(),
@@ -288,6 +304,7 @@ export const prospects = pgTable(
   {
     id: uuid("id").primaryKey().defaultRandom(),
     icpListId: uuid("icp_list_id").notNull().references(() => icpLists.id, { onDelete: "cascade" }),
+    workspace: workspaceEnum("workspace").notNull().default("SOFTWARE"),
     ownerId: uuid("owner_id").references(() => users.id, { onDelete: "set null" }),
     firstName: text("first_name").notNull(),
     lastName: text("last_name"),
@@ -302,6 +319,13 @@ export const prospects = pgTable(
     hiringSignal: jsonb("hiring_signal").$type<HiringSignal>(),
     status: prospectStatusEnum("status").notNull().default("ACTIVE"),
     currentStep: integer("current_step").notNull().default(0),
+    /** The current step's two parts: the email and the LinkedIn action */
+    emailDoneAt: timestamp("email_done_at", { withTimezone: true }),
+    linkedinDoneAt: timestamp("linkedin_done_at", { withTimezone: true }),
+    /** When the previous step was completed (the next step can't be due before this) */
+    stepDoneAt: timestamp("step_done_at", { withTimezone: true }),
+    /** When the last step was completed; no reply after MARKETING_WAIT_DAYS → Marketing list */
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
     startedAt: timestamp("started_at", { withTimezone: true }).defaultNow().notNull(),
     nextDueAt: timestamp("next_due_at", { withTimezone: true }),
     snoozeUntil: timestamp("snooze_until", { withTimezone: true }),
@@ -320,6 +344,7 @@ export const prospects = pgTable(
     dueIdx: index("prospects_due_idx").on(t.status, t.nextDueAt),
     ownerIdx: index("prospects_owner_idx").on(t.ownerId),
     listIdx: index("prospects_list_idx").on(t.icpListId),
+    wsIdx: index("prospects_workspace_idx").on(t.workspace, t.status),
   })
 );
 
@@ -358,7 +383,7 @@ export const mailboxes = pgTable(
     sendWindowStart: integer("send_window_start").notNull().default(9),
     sendWindowEnd: integer("send_window_end").notNull().default(17),
     timezone: text("timezone").notNull().default("Asia/Dubai"),
-    perRunLimit: integer("per_run_limit").notNull().default(4),
+    perRunLimit: integer("per_run_limit").notNull().default(1),
     status: text("status").notNull().default("CONNECTED"),
     lastError: text("last_error"),
     lastSyncAt: timestamp("last_sync_at", { withTimezone: true }),
@@ -378,6 +403,8 @@ export const outbox = pgTable(
     subject: text("subject").notNull(),
     body: text("body").notNull(),
     status: outboxStatusEnum("status").notNull().default("DRAFT"),
+    /** "Send all" queue: approved emails go out one at a time at these times (7–10 minutes apart) */
+    scheduledFor: timestamp("scheduled_for", { withTimezone: true }),
     approvedBy: uuid("approved_by"),
     approvedVia: actorEnum("approved_via"),
     sentAt: timestamp("sent_at", { withTimezone: true }),
@@ -430,6 +457,28 @@ export const aiUsage = pgTable(
     createdIdx: index("ai_usage_created_idx").on(t.createdAt),
   })
 );
+
+/* ======================= Team invitations ======================= */
+
+export const invites = pgTable(
+  "invites",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    email: text("email").notNull(),
+    role: roleEnum("role").notNull().default("REP"),
+    workspaces: workspaceEnum("workspaces").array().notNull(),
+    /** sha256 of the token in the link; the link works once */
+    tokenHash: text("token_hash").notNull(),
+    invitedBy: uuid("invited_by").references(() => users.id, { onDelete: "set null" }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    lastSentAt: timestamp("last_sent_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => ({ tokenIdx: uniqueIndex("invites_token_idx").on(t.tokenHash), emailIdx: index("invites_email_idx").on(t.email) })
+);
+export type Invite = typeof invites.$inferSelect;
 
 /* ======================= OAuth server for the Claude connector ======================= */
 
@@ -505,6 +554,7 @@ export type SequenceStep = typeof sequenceSteps.$inferSelect;
 export type Mailbox = typeof mailboxes.$inferSelect;
 export type OutboxRow = typeof outbox.$inferSelect;
 export type ProspectStatus = (typeof prospectStatusEnum.enumValues)[number];
+export type Workspace = (typeof workspaceEnum.enumValues)[number];
 export type Channel = (typeof channelEnum.enumValues)[number];
 export type Actor = (typeof actorEnum.enumValues)[number];
 

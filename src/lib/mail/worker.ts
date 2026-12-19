@@ -1,25 +1,27 @@
 /**
  * Background jobs. Run every 5 minutes via /api/cron (Vercel Cron, any scheduler) or `npm run worker`.
- *  1. Re-activate snoozed prospects
+ *  1. Re-activate snoozed prospects; move prospects with no reply after the closing step to the Marketing list
  *  2. Prepare email drafts for due steps (auto-approved if the rep's mailbox is in auto-send mode)
- *  3. Send approved emails inside each mailbox's sending window and daily cap
+ *  3. Send queued "Send all" emails at their times, and auto-send emails inside each mailbox's sending window,
+ *     never more than one per mailbox per run and never in bursts (spam protection), always within the daily cap
  *  4. Detect replies and bounces in each prospect's thread → stop the sequence
  *  5. Daily ICP list refill from Apollo (once per list per local day, after 07:00)
  *  6. Inbound lead emails (e.g. 55talent.com) → new leads
  */
-import { and, asc, eq, gte, inArray, isNotNull, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
 import type { Mailbox } from "@/db/schema";
 import { systemCtx, type Ctx } from "@/lib/services/context";
 import {
-  advanceProspect,
+  completePart,
   flagReplied,
   markBounced,
+  moveFinishedToMarketing,
   reactivateSnoozed,
   recordReply,
   refillList,
   renderStep,
-  stepsFor,
+  stepsForProspect,
 } from "@/lib/services/inside-sales";
 import { inboundSince, looksLikeUnsubscribe, MailError, sendEmail } from "./providers";
 import { syncInboundSources } from "@/lib/services/inbound";
@@ -52,13 +54,12 @@ async function mailboxFor(userId: string) {
 
 export async function prepareDrafts(now = new Date()) {
   const due = await db.query.prospects.findMany({
-    where: and(eq(prospects.status, "ACTIVE"), lte(prospects.nextDueAt, now), isNotNull(prospects.email), isNotNull(prospects.ownerId)),
-    with: { icpList: { columns: { sequenceId: true } } },
+    where: and(eq(prospects.status, "ACTIVE"), lte(prospects.nextDueAt, now), isNull(prospects.emailDoneAt), isNotNull(prospects.email), isNotNull(prospects.ownerId)),
     limit: 1000,
   });
   let created = 0;
   for (const p of due) {
-    const steps = await stepsFor(p.icpList.sequenceId);
+    const steps = await stepsForProspect(p);
     const step = steps[p.currentStep];
     if (!step || step.channel !== "EMAIL") continue;
     const mb = await mailboxFor(p.ownerId!);
@@ -116,7 +117,7 @@ export async function deliverOutbox(mb: Mailbox, o: OutboxRow, p: ProspectRow, c
   let inThread = false;
   try {
     const sameThread = p.threadId && p.mailboxId === mb.id;
-    const steps = await stepsFor((await db.query.icpLists.findFirst({ where: eq(icpLists.id, p.icpListId), columns: { sequenceId: true } }))?.sequenceId ?? null);
+    const steps = await stepsForProspect(p);
     const step = steps.find((s) => s.position === o.stepPosition);
     inThread = Boolean(sameThread && step?.replyInThread);
     res = await sendEmail(mb, {
@@ -128,7 +129,7 @@ export async function deliverOutbox(mb: Mailbox, o: OutboxRow, p: ProspectRow, c
     });
   } catch (e) {
     const msg = (e as Error).message;
-    await db.update(outbox).set({ status: "FAILED", error: msg.slice(0, 500) }).where(eq(outbox.id, o.id));
+    await db.update(outbox).set({ status: "FAILED", scheduledFor: null, error: msg.slice(0, 500) }).where(eq(outbox.id, o.id));
     const reconnect = e instanceof MailError && e.reconnect;
     if (reconnect) await db.update(mailboxes).set({ status: "NEEDS_RECONNECT", lastError: msg }).where(eq(mailboxes.id, mb.id));
     return { ok: false as const, error: msg, reconnect };
@@ -136,7 +137,7 @@ export async function deliverOutbox(mb: Mailbox, o: OutboxRow, p: ProspectRow, c
   // The email has left the inbox: from here on it is SENT, even if recording the rest fails,
   // so it can never be sent a second time.
   const sentAt = new Date();
-  await db.update(outbox).set({ status: "SENT", sentAt, providerMessageId: res.messageId, error: null }).where(eq(outbox.id, o.id));
+  await db.update(outbox).set({ status: "SENT", sentAt, scheduledFor: null, providerMessageId: res.messageId, error: null }).where(eq(outbox.id, o.id));
   try {
     await db
       .update(prospects)
@@ -147,11 +148,19 @@ export async function deliverOutbox(mb: Mailbox, o: OutboxRow, p: ProspectRow, c
         lastSentAt: sentAt,
       })
       .where(eq(prospects.id, p.id));
-    await advanceProspect(ctx, p.id, "SENT", { subject: o.subject, body: o.body, providerMessageId: res.messageId });
+    await completePart(ctx, p.id, "EMAIL", "SENT", { subject: o.subject, body: o.body, providerMessageId: res.messageId, step: o.stepPosition });
   } catch (e) {
     console.error(`Sent outbox ${o.id} but could not record the step:`, (e as Error).message);
   }
   return { ok: true as const };
+}
+
+/** Minimum gap between two background sends from the same mailbox (spam protection). */
+export const MIN_GAP_MS = 7 * 60_000;
+
+async function lastSentAt(mailboxId: string) {
+  const r = await db.query.outbox.findFirst({ where: and(eq(outbox.mailboxId, mailboxId), eq(outbox.status, "SENT")), orderBy: desc(outbox.sentAt), columns: { sentAt: true } });
+  return r?.sentAt ?? null;
 }
 
 export async function sendApproved(now = new Date()) {
@@ -159,24 +168,37 @@ export async function sendApproved(now = new Date()) {
   let sent = 0;
   const errors: string[] = [];
   for (const mb of mbs) {
-    if (!inSendWindow(mb, now)) continue;
     const n = await sentToday(mb);
-    const budget = Math.min(mb.perRunLimit, mb.dailyCap - n);
-    if (budget <= 0) continue;
-    const rows = await db
+    if (n >= mb.dailyCap) continue;
+    const base = and(eq(outbox.mailboxId, mb.id), eq(outbox.status, "APPROVED"), eq(prospects.status, "ACTIVE"), eq(prospects.currentStep, outbox.stepPosition), isNull(prospects.emailDoneAt));
+    // 1. "Send all" queue: the rep chose to send these; each goes out at its own time (already spaced 7–10 min).
+    let rows = await db
       .select({ o: outbox, p: prospects })
       .from(outbox)
       .innerJoin(prospects, eq(outbox.prospectId, prospects.id))
-      .where(and(eq(outbox.mailboxId, mb.id), eq(outbox.status, "APPROVED"), eq(prospects.status, "ACTIVE"), eq(prospects.currentStep, outbox.stepPosition)))
-      .orderBy(asc(outbox.updatedAt))
-      .limit(budget);
+      .where(and(base, isNotNull(outbox.scheduledFor), lte(outbox.scheduledFor, now)))
+      .orderBy(asc(outbox.scheduledFor))
+      .limit(1);
+    // 2. Auto-send / approved by Claude: inside the sending window, at least 7 minutes after the last email.
+    if (!rows.length) {
+      if (!inSendWindow(mb, now)) continue;
+      const last = await lastSentAt(mb.id);
+      if (last && now.getTime() - last.getTime() < MIN_GAP_MS) continue;
+      rows = await db
+        .select({ o: outbox, p: prospects })
+        .from(outbox)
+        .innerJoin(prospects, eq(outbox.prospectId, prospects.id))
+        .where(and(base, isNull(outbox.scheduledFor)))
+        .orderBy(asc(outbox.updatedAt))
+        .limit(Math.max(1, Math.min(mb.perRunLimit, 1)));
+    }
     for (const { o, p } of rows) {
       const owner = await ownerUser(p.ownerId);
       if (!owner) continue;
       // Claim the row, so "Send now" and this job never send the same email twice.
       const claimed = await db.update(outbox).set({ status: "SENDING" }).where(and(eq(outbox.id, o.id), eq(outbox.status, "APPROVED"))).returning({ id: outbox.id });
       if (!claimed.length) continue;
-      const ctx = { ...systemCtx(owner), actor: o.approvedVia === "CLAUDE" ? ("CLAUDE" as const) : ("SYSTEM" as const) };
+      const ctx = { ...systemCtx(owner, p.workspace), actor: o.approvedVia === "CLAUDE" ? ("CLAUDE" as const) : o.approvedVia === "USER" ? ("USER" as const) : ("SYSTEM" as const) };
       const r = await deliverOutbox(mb, o, p, ctx);
       if (r.ok) sent++;
       else {
@@ -199,7 +221,6 @@ export async function syncReplies() {
   for (const mb of mbs) {
     const owner = await ownerUser(mb.userId);
     if (!owner) continue;
-    const ctx = systemCtx(owner);
     const watched = await db
       .select()
       .from(prospects)
@@ -207,12 +228,13 @@ export async function syncReplies() {
         and(
           eq(prospects.mailboxId, mb.id),
           isNotNull(prospects.threadId),
-          inArray(prospects.status, ["ACTIVE", "FINISHED"]),
+          inArray(prospects.status, ["ACTIVE", "FINISHED", "MARKETING"]),
           gte(prospects.lastSentAt, since)
         )
       )
       .limit(500);
     for (const p of watched) {
+      const ctx = systemCtx(owner, p.workspace);
       try {
         const inbound = await inboundSince(mb, p.threadId!, new Date(p.startedAt.getTime() - 60_000));
         if (!inbound.length) continue;
@@ -258,7 +280,7 @@ export async function refillDueLists(now = new Date()) {
     if (l.lastRefillAt && localParts(l.lastRefillAt, zone).date === local.date) continue;
     const owner = await ownerUser(l.ownerId);
     if (!owner) continue;
-    const r = await refillList(systemCtx(owner), l.id);
+    const r = await refillList(systemCtx(owner, l.workspace), l.id);
     imported += r.imported;
     errors.push(...r.errors);
     n++;
@@ -268,11 +290,12 @@ export async function refillDueLists(now = new Date()) {
 
 export async function runWorker(now = new Date()) {
   const reactivated = await reactivateSnoozed();
+  const marketing = await moveFinishedToMarketing(now);
   const refill = await refillDueLists(now);
   const drafts = await prepareDrafts(now);
   const send = await sendApproved(now);
   const sync = await syncReplies();
   const inbound = await syncInboundSources();
-  return { at: now.toISOString(), reactivated, refill, drafts, send, sync, inbound };
+  return { at: now.toISOString(), reactivated, marketing, refill, drafts, send, sync, inbound };
 }
 

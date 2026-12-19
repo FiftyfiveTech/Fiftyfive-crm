@@ -127,6 +127,7 @@ export async function createLead(_prev: FormState, formData: FormData): Promise<
   const [row] = await db
     .insert(leads)
     .values({
+      workspace: user.workspace,
       firstName: d.firstName,
       lastName: d.lastName ?? null,
       title: d.title ?? null,
@@ -154,7 +155,7 @@ export async function updateLead(leadId: string, _prev: FormState, formData: For
   if (!parsed.success) return { error: parsed.error.issues[0]?.message ?? "Invalid input" };
   const d = parsed.data;
   const current = await db.query.leads.findFirst({ where: eq(leads.id, leadId) });
-  if (!current) return { error: "Lead not found" };
+  if (!current || current.workspace !== user.workspace) return { error: "Lead not found" };
 
   const companyId = await upsertCompany({ name: d.companyName, domain: d.companyDomain, country: d.companyCountry });
   const stageChanged = current.stage !== d.stage;
@@ -188,7 +189,7 @@ export async function updateLead(leadId: string, _prev: FormState, formData: For
 export async function deleteLead(leadId: string) {
   const user = await requireUser();
   const lead = await db.query.leads.findFirst({ where: eq(leads.id, leadId) });
-  if (!lead) return;
+  if (!lead || lead.workspace !== user.workspace) return;
   if (user.role !== "ADMIN" && lead.ownerId !== user.id) throw new Error("Only the owner or an admin can delete a lead.");
   await db.delete(leads).where(eq(leads.id, leadId));
   revalidateAll();
@@ -217,10 +218,27 @@ export async function moveStage(leadId: string, stage: Stage, lostReason?: strin
 }
 
 export async function bulkAssign(leadIds: string[], ownerId: string) {
-  await requireUser();
+  const user = await requireUser();
   if (!leadIds.length) return;
-  await db.update(leads).set({ ownerId }).where(inArray(leads.id, leadIds));
+  await db.update(leads).set({ ownerId }).where(and(inArray(leads.id, leadIds.slice(0, 500)), eq(leads.workspace, user.workspace)));
   revalidateAll();
+}
+
+/** Delete several leads with their activity and follow-ups. Owner or admin only; returns what was deleted and skipped. */
+export async function bulkDeleteLeads(leadIds: string[]): Promise<{ ok: true; deleted: number; skipped: number } | { ok: false; error: string }> {
+  const user = await requireUser();
+  const ids = Array.from(new Set(leadIds.filter((x) => typeof x === "string"))).slice(0, 500);
+  if (!ids.length) return { ok: false, error: "Select at least one lead." };
+  const rows = await db.query.leads.findMany({ where: and(inArray(leads.id, ids), eq(leads.workspace, user.workspace)), columns: { id: true, ownerId: true, email: true } });
+  const mine = rows.filter((l) => user.role === "ADMIN" || l.ownerId === user.id).map((l) => l.id);
+  if (!mine.length) return { ok: false, error: "You can only delete your own leads (admins can delete any)." };
+  await db.transaction(async (tx) => {
+    await tx.update(schema.prospects).set({ leadId: null }).where(inArray(schema.prospects.leadId, mine));
+    await tx.delete(leads).where(inArray(leads.id, mine));
+    await tx.insert(schema.auditLog).values({ userId: user.id, actor: "USER", action: "lead.bulk_delete", entityType: "lead", details: { count: mine.length, ids: mine } });
+  });
+  revalidateAll();
+  return { ok: true, deleted: mine.length, skipped: ids.length - mine.length };
 }
 
 /* ------------------------------- Activities ------------------------------- */
@@ -377,6 +395,7 @@ export async function importApolloProspects(prospects: ApolloProspect[], default
       const [row] = await db
         .insert(leads)
         .values({
+          workspace: user.workspace,
           firstName: p.firstName,
           lastName: p.lastName,
           title: p.title,
@@ -454,6 +473,7 @@ export async function importCsv(rows: CsvRow[], defaults: ImportDefaults): Promi
       const [row] = await db
         .insert(leads)
         .values({
+          workspace: user.workspace,
           firstName: r.firstName || r.email.split("@")[0],
           lastName: r.lastName || null,
           title: r.title || null,

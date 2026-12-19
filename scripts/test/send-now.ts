@@ -11,7 +11,7 @@ import { db, schema } from "../../src/db";
 import * as IS from "../../src/lib/services/inside-sales";
 import { connectMailbox } from "../../src/lib/mail/providers";
 import { runWorker } from "../../src/lib/mail/worker";
-import { saveEmailDraft, sendLeadEmail, sendManyNow, sendProspectEmailNow } from "../../src/lib/mail/send-now";
+import { myQueue, saveEmailDraft, sendAllSpaced, sendLeadEmail, sendProspectEmailNow, unqueue } from "../../src/lib/mail/send-now";
 
 const REP1 = "rep.one@example.test";
 const REP2 = "rep.two@example.test";
@@ -75,8 +75,8 @@ async function main() {
   IS.clearStepCache();
   const [u1] = await db.insert(schema.users).values({ name: "Rep One", email: REP1, role: "REP", passwordHash: await bcrypt.hash("test-password", 10), signature: "Rep One\nFiftyFive Technologies" }).returning();
   const [u2] = await db.insert(schema.users).values({ name: "Rep Two", email: REP2, role: "REP", passwordHash: await bcrypt.hash("test-password", 10) }).returning();
-  const ctx1 = { user: { id: u1.id, name: u1.name, email: u1.email, role: "REP" as const }, actor: "USER" as const };
-  const ctx2 = { user: { id: u2.id, name: u2.name, email: u2.email, role: "REP" as const }, actor: "USER" as const };
+  const ctx1 = { user: { id: u1.id, name: u1.name, email: u1.email, role: "REP" as const }, actor: "USER" as const, workspace: "SOFTWARE" as const };
+  const ctx2 = { user: { id: u2.id, name: u2.name, email: u2.email, role: "REP" as const }, actor: "USER" as const, workspace: "SOFTWARE" as const };
 
   // Rep 1 on Gmail in review mode, with a sending window that is CLOSED right now:
   // Send now is a person's click, so it must still go out.
@@ -87,7 +87,7 @@ async function main() {
 
   const list = await IS.createIcpList(ctx1, { name: "Send-now test list", region: "MIDDLE_EAST", serviceLine: "STAFF_AUGMENTATION", dailyLimit: 10, criteria: { titles: [], locations: [], employeeRanges: [], industries: [], hiringRoles: [], jobLocations: [] } });
   const mk = (first: string, owner: string, email: string | null = `${first.toLowerCase()}@acme-test.example`) =>
-    db.insert(schema.prospects).values({ icpListId: list.id, ownerId: owner, firstName: first, lastName: "Test", title: "CTO", email, nextDueAt: new Date(Date.now() - 60_000) }).returning().then((r) => r[0]);
+    db.insert(schema.prospects).values({ icpListId: list.id, ownerId: owner, firstName: first, lastName: "Test", title: "CTO", email, linkedinUrl: `https://www.linkedin.com/in/${first.toLowerCase()}-test`, nextDueAt: new Date(Date.now() - 60_000) }).returning().then((r) => r[0]);
   const A = await mk("Amal", u1.id);
   const B = await mk("Bilal", u1.id);
   const C = await mk("Chen", u1.id);
@@ -108,22 +108,23 @@ async function main() {
   o = await outboxFor(A.id, 0);
   assert.equal(o?.status, "SENT"); assert.equal(o?.approvedVia, "USER"); assert.equal(o?.approvedBy, u1.id);
   let a = await byId(A.id);
-  assert.equal(a!.currentStep, 1, "moved on to the LinkedIn step"); assert.ok(a!.threadId); assert.equal(a!.mailboxId, mb1);
+  assert.equal(a!.currentStep, 0, "still step 1 until the LinkedIn part is done"); assert.ok(a!.emailDoneAt, "email part marked done"); assert.ok(a!.threadId); assert.equal(a!.mailboxId, mb1);
   const touch = await db.query.touches.findFirst({ where: eq(schema.touches.prospectId, A.id) });
   assert.equal(touch?.kind, "SENT"); assert.equal(touch?.actor, "USER");
   const aud = await db.query.auditLog.findFirst({ where: eq(schema.auditLog.action, "outbox.send_now") });
   assert.ok(aud, "send is audit-logged");
-  log("Send now: edited email sent at once from Gmail (even outside the sending window), step advanced, logged");
+  log("Send now: edited email sent at once from Gmail (even outside the sending window), email part done, logged");
 
   // 3. Guardrails
-  await rejects(sendProspectEmailNow(ctx1, A.id, null), /not an email/, "LinkedIn step can't be emailed");
+  await rejects(sendProspectEmailNow(ctx1, A.id, null), /already been sent/, "the step's email can't go twice");
+  await rejects(sendProspectEmailNow({ ...ctx1, workspace: "GAMING" }, B.id, null), /not found/, "not from the other workspace");
   await rejects(sendProspectEmailNow(ctx1, D.id, null), /Only the prospect's owner/, "can't send from someone else's prospect");
   await rejects(sendProspectEmailNow(ctx1, E.id, null), /no email address/, "no address");
   await rejects(sendProspectEmailNow(ctx1, F.id, { subject: "  ", body: "Hi" }), /Add a subject/, "empty subject");
   await db.update(schema.prospects).set({ status: "UNSUBSCRIBED" }).where(eq(schema.prospects.id, F.id));
   await rejects(sendProspectEmailNow(ctx1, F.id, null), /unsubscribed/, "unsubscribed never emailed");
   assert.equal(sent.length, 1, "none of those sent anything");
-  log("Blocked: non-email step, another rep's prospect, no address, empty subject, unsubscribed");
+  log("Blocked: email already sent for this step, other workspace, another rep's prospect, no address, empty subject, unsubscribed");
 
   // 4. No draft yet → sends the sequence email as written
   await sendProspectEmailNow(ctx1, B.id, null);
@@ -148,15 +149,19 @@ async function main() {
   assert.equal((await outboxFor(G.id, 0))?.status, "SENT");
   log("Failed send is shown, nothing advances, and a retry sends it");
 
-  // 7. Follow-up goes in the same thread, as Re: <edited subject>
-  await IS.markStepDone(ctx1, A.id, "Connection request sent");
+  // 7. Follow-up: not before its day; then in the same thread, as Re: <edited subject>
+  await IS.markPartDone(ctx1, A.id, "LINKEDIN", "Connection request sent", 0);
+  a = await byId(A.id);
+  assert.equal(a!.currentStep, 1);
+  await rejects(sendProspectEmailNow(ctx1, A.id, null), /isn't due yet/, "follow-up 1 waits for day 4");
+  await db.update(schema.prospects).set({ nextDueAt: new Date(Date.now() - 1000) }).where(eq(schema.prospects.id, A.id));
   await sendProspectEmailNow(ctx1, A.id, null);
   const fu = sent[sent.length - 1];
   a = await byId(A.id);
   assert.equal(fu.threadId, sent[0].threadId, "same Gmail thread");
   assert.ok(fu.inReplyTo, "In-Reply-To set");
   assert.equal(fu.subject, "Re: Quick question for Amal");
-  log("Follow-up sent in the same thread as 'Re: <the subject the rep sent>'");
+  log("Follow-up not sent before its day; then sent in the same thread as 'Re: <the subject the rep sent>'");
 
   // 8. Background job and Send now don't double-send an approved email
   const H = await mk("Hana", u1.id);
@@ -178,12 +183,39 @@ async function main() {
   assert.notEqual((await outboxFor(I.id, 0))?.status, "SENT");
   log(`Daily cap enforced on Send now (${sentToday}/${sentToday})`);
 
-  // 10. Send all now: sends until the cap, then stops with the reason
-  await db.update(schema.mailboxes).set({ dailyCap: sentToday + 2 }).where(eq(schema.mailboxes.id, mb1));
-  const J = await mk("Jana", u1.id); const K = await mk("Kofi", u1.id);
-  const many = await sendManyNow(ctx1, [I.id, J.id, K.id]);
-  assert.equal(many.sent, 2); assert.equal(many.failed.length, 1); assert.match(many.failed[0].error, /Daily limit/);
-  log("Send all now: sent 2, stopped at the daily cap with a clear reason");
+  // 10. Send all: first email now (if nothing went out in the last 7 minutes), the rest queued 7–10 minutes apart, within the cap
+  await db.update(schema.mailboxes).set({ dailyCap: sentToday + 3 }).where(eq(schema.mailboxes.id, mb1));
+  const J = await mk("Jana", u1.id); const K = await mk("Kofi", u1.id); const M = await mk("Maya", u1.id);
+  let many = await sendAllSpaced(ctx1, [I.id, J.id, K.id, M.id]);
+  assert.equal(many.sentNow, 0, "an email went out less than 7 minutes ago, so nothing goes this second");
+  assert.equal(many.queued, 3); assert.equal(many.overCap, 1, "the 4th is over the daily cap");
+  let q = await myQueue(ctx1);
+  assert.equal(q.length, 3);
+  const gaps = q.slice(1).map((x, i) => (x.scheduledFor!.getTime() - q[i].scheduledFor!.getTime()) / 60_000);
+  assert.ok(gaps.every((g) => g >= 7 && g <= 10.01), `queued 7–10 minutes apart (${gaps.map((g) => g.toFixed(1)).join(", ")})`);
+  assert.equal((await outboxFor(I.id, 0))?.status, "APPROVED");
+  // Remove one, then cancel the rest
+  assert.equal(await unqueue(ctx1, J.id), 1);
+  assert.equal((await outboxFor(J.id, 0))?.status, "DRAFT");
+  assert.equal((await myQueue(ctx1)).length, 2);
+  assert.equal(await unqueue(ctx1), 2);
+  assert.equal((await myQueue(ctx1)).length, 0);
+  // Nothing sent recently → the first goes straight away
+  await db.update(schema.outbox).set({ sentAt: new Date(Date.now() - 30 * 60_000) }).where(eq(schema.outbox.mailboxId, mb1));
+  many = await sendAllSpaced(ctx1, [I.id, J.id]);
+  assert.equal(many.sentNow, 1); assert.equal(many.queued, 1);
+  q = await myQueue(ctx1);
+  const wait = (q[0].scheduledFor!.getTime() - Date.now()) / 60_000;
+  assert.ok(wait > 6.9 && wait <= 10.01, `second email ~7–10 minutes after the first (${wait.toFixed(1)})`);
+  // The background job sends the queued one at its time, even outside the sending window
+  await db.update(schema.mailboxes).set({ sendWindowStart: (new Date().getUTCHours() + 2) % 24, sendWindowEnd: (new Date().getUTCHours() + 3) % 24 || 24, dailyCap: 500 }).where(eq(schema.mailboxes.id, mb1));
+  const n0 = sent.length;
+  await runWorker(new Date(Date.now() + 2 * 60_000));
+  assert.equal(sent.length, n0, "not before its time");
+  await runWorker(new Date(q[0].scheduledFor!.getTime() + 1000));
+  assert.equal(sent.length, n0 + 1, "sent at its time");
+  assert.equal((await outboxFor(q[0].prospectId, 0))?.status, "SENT");
+  log("Send all: never a burst; first now only if nothing went out in 7 min, rest queued 7–10 min apart, cap respected, cancel/remove work");
 
   // 11. Outlook works too
   await sendProspectEmailNow(ctx2, D.id, { subject: "Hello Dana", body: "Hi Dana,\n\nFrom Outlook." });
@@ -194,7 +226,7 @@ async function main() {
 
   // 12. Lead emails: in the outreach thread, or a fresh email; logged; owner-only
   await db.update(schema.mailboxes).set({ dailyCap: 500 }).where(eq(schema.mailboxes.id, mb1));
-  const [lead] = await db.insert(schema.leads).values({ firstName: "Amal", lastName: "Test", email: "amal@acme-test.example", ownerId: u1.id, region: "MIDDLE_EAST", serviceLine: "STAFF_AUGMENTATION", source: "ICP_OUTREACH" }).returning();
+  const [lead] = await db.insert(schema.leads).values({ workspace: "SOFTWARE", firstName: "Amal", lastName: "Test", email: "amal@acme-test.example", ownerId: u1.id, region: "MIDDLE_EAST", serviceLine: "STAFF_AUGMENTATION", source: "ICP_OUTREACH" }).returning();
   await db.update(schema.prospects).set({ leadId: lead.id }).where(eq(schema.prospects.id, A.id));
   const r1 = await sendLeadEmail(ctx1, lead.id, { subject: "Re: Quick question for Amal", body: "Hi Amal,\n\nThanks for the call." }, { inThread: true });
   assert.equal(r1.inThread, true);

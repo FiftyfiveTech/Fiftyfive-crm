@@ -22,6 +22,7 @@ const STATUS_STYLE: Record<ProspectStatus, string> = {
   SNOOZED: "bg-amber-50 text-amber-800",
   NOT_INTERESTED: "bg-red-50 text-red-700",
   FINISHED: "bg-slate-100 text-slate-600",
+  MARKETING: "bg-violet-50 text-violet-800",
   BOUNCED: "bg-red-50 text-red-700",
   UNSUBSCRIBED: "bg-slate-100 text-slate-600",
 };

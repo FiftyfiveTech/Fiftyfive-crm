@@ -1,0 +1,1 @@
+ALTER TABLE "mailboxes" ALTER COLUMN "per_run_limit" SET DEFAULT 1;

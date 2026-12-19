@@ -1,27 +1,32 @@
 import "server-only";
 import { and, asc, count, desc, eq, ilike, isNull, lt, lte, or, sql, type SQL } from "drizzle-orm";
 import { db, schema } from "@/db";
-import type { Region, ServiceLine, Stage, LeadSource } from "@/db/schema";
+import type { Region, ServiceLine, Stage, LeadSource, Workspace } from "@/db/schema";
 
 const { leads, companies, users, tasks, prospects } = schema;
 
 /** Sidebar badges: the user's overdue follow-ups, and today's outreach work (steps due today + replies to handle). */
-export async function myWorkCounts(userId: string) {
+export async function myWorkCounts(userId: string, workspace: Workspace) {
   const end = new Date();
   end.setHours(23, 59, 59, 999);
   const [[{ overdue }], [{ due }], [{ replied }]] = await Promise.all([
-    db.select({ overdue: count() }).from(tasks).where(and(isNull(tasks.completedAt), lt(tasks.dueAt, new Date()), eq(tasks.assigneeId, userId))),
-    db.select({ due: count() }).from(prospects).where(and(eq(prospects.status, "ACTIVE"), lte(prospects.nextDueAt, end), eq(prospects.ownerId, userId))),
-    db.select({ replied: count() }).from(prospects).where(and(eq(prospects.status, "REPLIED"), eq(prospects.ownerId, userId))),
+    db.select({ overdue: count() }).from(tasks).innerJoin(leads, eq(tasks.leadId, leads.id)).where(and(eq(leads.workspace, workspace), isNull(tasks.completedAt), lt(tasks.dueAt, new Date()), eq(tasks.assigneeId, userId))),
+    db.select({ due: count() }).from(prospects).where(and(eq(prospects.workspace, workspace), eq(prospects.status, "ACTIVE"), lte(prospects.nextDueAt, end), eq(prospects.ownerId, userId))),
+    db.select({ replied: count() }).from(prospects).where(and(eq(prospects.workspace, workspace), eq(prospects.status, "REPLIED"), eq(prospects.ownerId, userId))),
   ]);
-  return { overdue, today: due + replied };
+  const [{ marketing }] = await db.select({ marketing: count() }).from(prospects).where(and(eq(prospects.workspace, workspace), eq(prospects.status, "MARKETING")));
+  return { overdue, today: due + replied, marketing };
 }
 
 export async function listUsers() {
-  return db.select({ id: users.id, name: users.name, email: users.email, role: users.role }).from(users).orderBy(asc(users.name));
+  return db
+    .select({ id: users.id, name: users.name, email: users.email, role: users.role, workspaces: users.workspaces, status: users.status })
+    .from(users)
+    .orderBy(asc(users.name));
 }
 
 export type LeadFilters = {
+  workspace: Workspace;
   q?: string;
   stage?: Stage | "OPEN";
   region?: Region;
@@ -31,7 +36,7 @@ export type LeadFilters = {
 };
 
 export function leadWhere(f: LeadFilters): SQL | undefined {
-  const conds: SQL[] = [];
+  const conds: SQL[] = [eq(leads.workspace, f.workspace)];
   if (f.q) {
     const like = `%${f.q}%`;
     conds.push(
@@ -55,7 +60,7 @@ export function leadWhere(f: LeadFilters): SQL | undefined {
   return conds.length ? and(...conds) : undefined;
 }
 
-const nextTaskSql = sql<Date | null>`(select min(${tasks.dueAt}) from ${tasks} where ${tasks.leadId} = ${leads.id} and ${tasks.completedAt} is null)`;
+const nextTaskSql = sql<Date | null>`(select min(${tasks.dueAt}) from ${tasks} where ${tasks.leadId} = "leads"."id" and ${tasks.completedAt} is null)`;
 
 export async function listLeads(f: LeadFilters, page = 1, pageSize = 50) {
   const where = leadWhere(f);
@@ -73,6 +78,7 @@ export async function listLeads(f: LeadFilters, page = 1, pageSize = 50) {
       dealValue: leads.dealValue,
       updatedAt: leads.updatedAt,
       companyName: companies.name,
+      ownerId: leads.ownerId,
       ownerName: users.name,
       nextTask: nextTaskSql,
     })
@@ -127,7 +133,7 @@ export async function getLead(id: string) {
   });
 }
 
-export async function openTasks(assigneeId?: string) {
+export async function openTasks(workspace: Workspace, assigneeId?: string) {
   return db
     .select({
       id: tasks.id,
@@ -144,13 +150,13 @@ export async function openTasks(assigneeId?: string) {
     .innerJoin(leads, eq(tasks.leadId, leads.id))
     .leftJoin(companies, eq(leads.companyId, companies.id))
     .leftJoin(users, eq(tasks.assigneeId, users.id))
-    .where(and(isNull(tasks.completedAt), assigneeId ? eq(tasks.assigneeId, assigneeId) : undefined))
+    .where(and(eq(leads.workspace, workspace), isNull(tasks.completedAt), assigneeId ? eq(tasks.assigneeId, assigneeId) : undefined))
     .orderBy(asc(tasks.dueAt))
     .limit(500);
 }
 
 /** Open leads with no open follow-up task — these are slipping through the cracks. */
-export async function leadsWithoutNextStep(ownerId?: string) {
+export async function leadsWithoutNextStep(workspace: Workspace, ownerId?: string) {
   return db
     .select({
       id: leads.id,
@@ -164,8 +170,9 @@ export async function leadsWithoutNextStep(ownerId?: string) {
     .leftJoin(companies, eq(leads.companyId, companies.id))
     .where(
       and(
+        eq(leads.workspace, workspace),
         sql`${leads.stage} NOT IN ('WON','LOST','NEW')`,
-        sql`not exists (select 1 from ${tasks} where ${tasks.leadId} = ${leads.id} and ${tasks.completedAt} is null)`,
+        sql`not exists (select 1 from ${tasks} where ${tasks.leadId} = "leads"."id" and ${tasks.completedAt} is null)`,
         ownerId ? eq(leads.ownerId, ownerId) : undefined
       )
     )
@@ -173,7 +180,7 @@ export async function leadsWithoutNextStep(ownerId?: string) {
     .limit(50);
 }
 
-export async function dashboardStats(f: { region?: Region; service?: ServiceLine; owner?: string }) {
+export async function dashboardStats(f: { workspace: Workspace; region?: Region; service?: ServiceLine; owner?: string }) {
   const where = leadWhere(f);
   const byStage = await db
     .select({ stage: leads.stage, n: sql<number>`count(*)::int`, value: sql<number>`coalesce(sum(${leads.dealValue}),0)::int` })

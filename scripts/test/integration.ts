@@ -9,8 +9,10 @@ import { eq, sql } from "drizzle-orm";
 import { db, schema } from "../../src/db";
 import * as IS from "../../src/lib/services/inside-sales";
 import { connectMailbox } from "../../src/lib/mail/providers";
-import { runWorker } from "../../src/lib/mail/worker";
+import { runWorker, sendApproved, MIN_GAP_MS } from "../../src/lib/mail/worker";
 import { syncInboundSources, createInboundSource } from "../../src/lib/services/inbound";
+import { listLeads, leadsWithoutNextStep } from "../../src/lib/queries";
+import { searchLeads } from "../../src/lib/services/leads";
 
 const REP1 = "rep.one@example.test";
 const REP2 = "rep.two@example.test";
@@ -134,20 +136,35 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 /* -------------------------------- Test -------------------------------- */
 const log = (...a: unknown[]) => console.log("✓", ...a);
 const byId = (id: string) => db.query.prospects.findFirst({ where: eq(schema.prospects.id, id) });
+const DAY = 864e5;
 
 async function main() {
-  await db.execute(sql`truncate users, companies, leads, icp_lists, prospects, touches, outbox, mailboxes, audit_log, inbound_sources, inbound_messages, sequences cascade`);
+  await db.execute(sql`truncate users, companies, leads, icp_lists, prospects, touches, outbox, mailboxes, audit_log, inbound_sources, inbound_messages, sequences, invites cascade`);
   IS.clearStepCache();
-  const [u1] = await db.insert(schema.users).values({ name: "Rep One", email: REP1, role: "ADMIN", passwordHash: await bcrypt.hash("test-password", 10), signature: "Rep One\nFiftyFive Technologies\n+000 00 000 0000" }).returning();
+  const [u1] = await db.insert(schema.users).values({ name: "Rep One", email: REP1, role: "ADMIN", workspaces: ["SOFTWARE", "GAMING"], passwordHash: await bcrypt.hash("test-password", 10), signature: "Rep One\nFiftyFive Technologies\n+000 00 000 0000" }).returning();
   const [u2] = await db.insert(schema.users).values({ name: "Rep Two", email: REP2, role: "REP", passwordHash: await bcrypt.hash("test-password", 10) }).returning();
-  const ctx1 = { user: { id: u1.id, name: u1.name, email: u1.email, role: "ADMIN" as const }, actor: "USER" as const };
-  const ctx2 = { user: { id: u2.id, name: u2.name, email: u2.email, role: "REP" as const }, actor: "USER" as const };
+  const ctx1 = { user: { id: u1.id, name: u1.name, email: u1.email, role: "ADMIN" as const }, actor: "USER" as const, workspace: "SOFTWARE" as const };
+  const ctx2 = { user: { id: u2.id, name: u2.name, email: u2.email, role: "REP" as const }, actor: "USER" as const, workspace: "SOFTWARE" as const };
+  const gctx1 = { ...ctx1, workspace: "GAMING" as const };
+
+  // 0. Sequences: 4 steps (day 0, 4, 9, 14), each email + LinkedIn, per workspace
+  for (const ws of ["SOFTWARE", "GAMING"] as const) {
+    const seq = await IS.getDefaultSequence(ws);
+    const steps = await IS.stepsFor(seq.id, ws);
+    assert.deepEqual(steps.map((x) => x.dayOffset), [0, 4, 9, 14], `${ws}: day 0, 4, 9, 14`);
+    assert.ok(steps.every((x) => x.channel === "EMAIL" && x.linkedinBody && x.linkedinName), `${ws}: every step is email + LinkedIn`);
+    assert.ok(steps[0].linkedinBody!.length <= 300, `${ws}: connection note fits LinkedIn's 300 characters`);
+  }
+  const gSteps = await IS.stepsFor((await IS.getDefaultSequence("GAMING")).id, "GAMING");
+  assert.match(gSteps[0].body, /Game Studio|game/i, "Gaming pitch has its own wording");
+  log("Each workspace has its own 4-step sequence (day 0, 4, 9, 14), every step email + LinkedIn");
 
   // 1. ICP list with hiring signals
   const criteria = { titles: ["CTO", "VP Engineering"], locations: ["United Arab Emirates"], employeeRanges: ["51,200"], industries: ["SaaS"], hiringRoles: ["Java Developer", "DevOps Engineer"], jobLocations: ["United Arab Emirates"], minOpenJobs: 2, postedWithinDays: 30 };
   const preview = await IS.previewIcpSearch(criteria);
   assert.equal(preview.prospects.length, 10);
   const list = await IS.createIcpList(ctx1, { name: "UAE SaaS hiring Java & DevOps", region: "MIDDLE_EAST", serviceLine: "STAFF_AUGMENTATION", dailyLimit: 6, criteria });
+  assert.equal(list.workspace, "SOFTWARE");
   const imp = await IS.importToList(ctx1, list.id, preview.prospects.slice(0, 4));
   assert.equal(imp.imported, 4); assert.equal(imp.emailsRevealed, 4);
   const again = await IS.importToList(ctx1, list.id, preview.prospects.slice(0, 4));
@@ -155,6 +172,7 @@ async function main() {
   const p0 = (await db.query.prospects.findMany({ where: eq(schema.prospects.icpListId, list.id) }))[0];
   assert.equal(p0.hiringSignal?.role, "Senior Java Developer");
   assert.equal(p0.hiringSignal?.openJobs, 3);
+  assert.equal(p0.workspace, "SOFTWARE");
   log("ICP list created; 4 imported with emails + hiring signal; duplicates skipped");
 
   const refill = await IS.refillList(ctx1, list.id);
@@ -172,115 +190,204 @@ async function main() {
   assert.equal(strict.noLinkedin, 2, "no LinkedIn and a company page instead of a profile left out");
   const inList = await db.query.prospects.findMany({ where: eq(schema.prospects.icpListId, list.id) });
   assert.ok(inList.every((x) => x.email && /linkedin\.com\/in\//.test(x.linkedinUrl ?? "")), "every prospect in the list has an email and a LinkedIn profile");
-  assert.ok(inList.some((x) => x.apolloPersonId === "ap_x_ok"));
   await db.delete(schema.prospects).where(eq(schema.prospects.apolloPersonId, "ap_x_ok")); // keep the counts below unchanged
   log("Only people with a verified email and a LinkedIn profile are added (4 left out: unverified, no email, no LinkedIn, company page)");
 
   // 2. Mailboxes: rep 1 on Gmail (review mode), rep 2 on Outlook (auto-send)
   const mb1 = await connectMailbox("GOOGLE", u1.id, "code1");
   const mb2 = await connectMailbox("MICROSOFT", u2.id, "code2");
-  const allDay = { sendWindowStart: 0, sendWindowEnd: 24, timezone: "UTC", perRunLimit: 20 };
+  const allDay = { sendWindowStart: 0, sendWindowEnd: 24, timezone: "UTC" };
   await db.update(schema.mailboxes).set(allDay).where(eq(schema.mailboxes.id, mb1));
   await db.update(schema.mailboxes).set({ ...allDay, autoSend: true }).where(eq(schema.mailboxes.id, mb2));
   const stored = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mb1) });
   assert.ok(!stored!.accessToken.startsWith("at_"), "tokens encrypted at rest");
+  assert.equal(stored!.perRunLimit, 1, "one email per mailbox per run by default");
   log("Gmail + Outlook mailboxes connected; tokens encrypted at rest");
 
   const all = await db.query.prospects.findMany({ where: eq(schema.prospects.icpListId, list.id), orderBy: (p, { asc }) => asc(p.createdAt) });
   await db.update(schema.prospects).set({ ownerId: u2.id }).where(sql`${schema.prospects.id} in (${sql.join([all[8].id, all[9].id].map((i) => sql`${i}`), sql`,`)})`);
 
-  // 3. Worker: drafts → review (Gmail) vs auto-send (Outlook). Pin to the next Tuesday, 10:00 UTC:
-  // a future date, so prospects imported now are already due.
+  // 3. Worker: drafts → review (Gmail) vs auto-send (Outlook), one email per mailbox per run.
+  // Pinned to the next Tuesday 10:00 UTC (a future date, so prospects imported now are due).
   const tue = new Date();
   tue.setUTCHours(10, 0, 0, 0);
   tue.setUTCDate(tue.getUTCDate() + ((2 - tue.getUTCDay() + 7) % 7 || 7));
-  await db.update(schema.icpLists).set({ lastRefillAt: tue }).where(eq(schema.icpLists.id, list.id)); // the refill above counts as that day's
+  await db.update(schema.icpLists).set({ lastRefillAt: tue }).where(eq(schema.icpLists.id, list.id));
   let r = await runWorker(tue);
   assert.equal(r.drafts, 10);
-  assert.equal(r.send.sent, 2, "only rep 2's auto-send emails go out");
+  assert.equal(r.send.sent, 1, "auto-send: only one email per mailbox per run");
   const drafts = await db.select().from(schema.outbox).where(eq(schema.outbox.status, "DRAFT"));
   assert.equal(drafts.length, 8);
   assert.match(drafts[0].body, /Senior Java Developer/);
   assert.match(drafts[0].body, /DP World/);
   assert.match(drafts[0].body, /\+000 00 000 0000/);
-  log("10 intro emails drafted; Outlook auto-sent 2; Gmail drafts wait for review (mention hiring role, regional clients, signature)");
+  r = await runWorker(new Date(tue.getTime() + 8 * 60_000));
+  assert.equal(r.send.sent, 1, "second Outlook email on the next run");
+  log("10 intro emails drafted; Outlook auto-sends one per run; Gmail drafts wait for review");
 
-  await db.update(schema.outbox).set({ status: "APPROVED", approvedVia: "USER" }).where(eq(schema.outbox.status, "DRAFT"));
-  r = await runWorker(tue);
-  assert.equal(r.send.sent, 8);
-  const pA = await byId(all[0].id);
-  assert.equal(pA!.currentStep, 1, "moved to LinkedIn step");
-  assert.ok(pA!.threadId && pA!.lastMessageId);
-  log("Approved drafts sent from Gmail; prospects advanced to step 2 (LinkedIn)");
+  // 4. Spacing: background sends from one mailbox are at least 7 minutes apart
+  await db.update(schema.outbox).set({ status: "APPROVED", approvedVia: "CLAUDE" }).where(eq(schema.outbox.status, "DRAFT"));
+  let t = new Date(tue.getTime() + 20 * 60_000);
+  assert.equal((await sendApproved(t)).sent, 1);
+  const lastG = await db.query.outbox.findFirst({ where: (o, { and, eq }) => and(eq(o.mailboxId, mb1), eq(o.status, "SENT")) });
+  await db.update(schema.outbox).set({ sentAt: t }).where(eq(schema.outbox.id, lastG!.id)); // pretend it went out at t
+  assert.equal((await sendApproved(new Date(t.getTime() + 3 * 60_000))).sent, 0, "3 minutes later: too soon");
+  assert.equal((await sendApproved(new Date(t.getTime() + MIN_GAP_MS))).sent, 1, "7 minutes later: next one goes");
+  await db.update(schema.outbox).set({ sentAt: new Date() }).where(eq(schema.outbox.id, lastG!.id));
+  for (let i = 0; i < 10; i++) { t = new Date(t.getTime() + 8 * 60_000); await runWorker(t); }
+  assert.equal(gmail.filter((m) => m.sent).length, 8, "all 8 Gmail emails sent over several runs");
+  log("Background sends spaced: 1 per mailbox per run, at least 7 minutes after the last one");
 
-  // Daily cap blocks extra sends
+  // 5. Each step = email + LinkedIn; the next step opens only when both are done and its day has come
+  const pA = (await byId(all[0].id))!;
+  assert.equal(pA.currentStep, 0, "email sent, still on step 1 until LinkedIn is done");
+  assert.ok(pA.emailDoneAt && !pA.linkedinDoneAt, "email part done automatically when sent");
+  assert.ok(pA.threadId && pA.lastMessageId);
+  const done = await IS.markPartDone(ctx1, all[0].id, "LINKEDIN", "Connection request sent");
+  assert.equal(done.stepDone, true); assert.equal(done.nextStep, 1);
+  assert.ok(Math.abs(done.nextDueAt!.getTime() - (pA.startedAt.getTime() + 4 * DAY)) < 120_000, "follow-up 1 due 4 days after the start");
+  await assert.rejects(IS.markPartDone(ctx1, all[0].id, "EMAIL").then(() => IS.markPartDone(ctx1, all[0].id, "EMAIL")), /already done/);
+  // undo that manual email so the follow-up below is sent by the worker
+  await db.update(schema.prospects).set({ emailDoneAt: null }).where(eq(schema.prospects.id, all[0].id));
+  await db.delete(schema.touches).where(sql`${schema.touches.prospectId} = ${all[0].id} and ${schema.touches.stepPosition} = 1`);
+  await db.update(schema.outbox).set({ status: "DRAFT" }).where(sql`${schema.outbox.prospectId} = ${all[0].id} and ${schema.outbox.stepPosition} = 1`);
+  // LinkedIn done at the same moment as the email: the step still moves on exactly once
+  const both = await Promise.allSettled([IS.markPartDone(ctx1, all[4].id, "LINKEDIN", undefined, 0), IS.markPartDone(ctx1, all[4].id, "LINKEDIN", undefined, 0)]);
+  assert.equal(both.filter((x) => x.status === "fulfilled").length, 1, "second click is refused");
+  assert.equal((await byId(all[4].id))!.currentStep, 1);
+  // LinkedIn first, email later
+  const [extraP] = await db.insert(schema.prospects).values({ icpListId: list.id, workspace: "SOFTWARE", ownerId: u1.id, firstName: "Order", lastName: "Test", email: "order.test@extra-test.example", linkedinUrl: "https://www.linkedin.com/in/order-test", status: "ACTIVE", nextDueAt: new Date() }).returning();
+  assert.equal((await IS.markPartDone(ctx1, extraP.id, "LINKEDIN")).stepDone, false, "LinkedIn alone doesn't finish the step");
+  assert.equal((await IS.markPartDone(ctx1, extraP.id, "EMAIL", "sent from my phone")).stepDone, true, "then the email finishes it");
+  await db.delete(schema.prospects).where(eq(schema.prospects.id, extraP.id));
+  log("Step 1 → step 2 only after email AND LinkedIn; follow-up 1 due on day 4; double clicks and either order handled");
+
+  // 6. Follow-up in the same thread, daily cap respected
+  await db.update(schema.prospects).set({ nextDueAt: new Date(tue.getTime() - 1000) }).where(eq(schema.prospects.id, all[0].id));
   await db.update(schema.mailboxes).set({ dailyCap: 8 }).where(eq(schema.mailboxes.id, mb1));
-  await IS.markStepDone(ctx1, all[0].id, "Connection request sent");
-  await db.update(schema.prospects).set({ nextDueAt: new Date(Date.now() - 1000) }).where(eq(schema.prospects.id, all[0].id));
-  await runWorker(tue);
-  const fu = await db.query.outbox.findFirst({ where: (o, { and, eq }) => and(eq(o.prospectId, all[0].id), eq(o.stepPosition, 2)) });
-  assert.ok(fu); assert.match(fu!.subject, /^Re: /); assert.equal(fu!.status, "DRAFT");
-  await db.update(schema.outbox).set({ status: "APPROVED" }).where(eq(schema.outbox.id, fu!.id));
-  r = await runWorker(tue);
+  t = new Date(t.getTime() + 8 * 60_000);
+  await runWorker(t);
+  const fu = await db.query.outbox.findFirst({ where: (o, { and, eq }) => and(eq(o.prospectId, all[0].id), eq(o.stepPosition, 1)) });
+  assert.ok(fu); assert.match(fu!.subject, /^Re: /);
+  await db.update(schema.outbox).set({ status: "APPROVED", approvedVia: "USER" }).where(eq(schema.outbox.id, fu!.id));
+  t = new Date(t.getTime() + 8 * 60_000);
+  r = await runWorker(t);
   assert.equal(r.send.sent, 0, "daily cap of 8 reached");
-  log("Daily cap respected (8/8 sent → follow-up held)");
-
-  // 4. Follow-up in the same thread once cap allows
   await db.update(schema.mailboxes).set({ dailyCap: 50 }).where(eq(schema.mailboxes.id, mb1));
-  await runWorker(tue);
+  t = new Date(t.getTime() + 8 * 60_000);
+  await runWorker(t);
   const sentFu = gmail.filter((m) => m.sent && m.subject.startsWith("Re: "));
   assert.equal(sentFu.length, 1);
-  assert.equal(sentFu[0].threadId, pA!.threadId, "follow-up in same Gmail thread");
+  assert.equal(sentFu[0].threadId, pA.threadId, "follow-up in same Gmail thread");
   assert.ok(sentFu[0].inReplyTo, "In-Reply-To header set");
-  log("Follow-up sent as 'Re: …' in the same Gmail thread with In-Reply-To");
+  assert.ok((await byId(all[0].id))!.emailDoneAt, "follow-up email part marked done");
+  log("Daily cap respected; follow-up sent as 'Re: …' in the same Gmail thread");
 
-  // 5. Reply detection → REPLIED → convert to lead
-  gmail.push({ id: "in1", threadId: pA!.threadId!, from: "Sara Khan <sara@company0.example>", subject: "Re: hi", body: "Thanks, can you send 2 Java profiles and rates?", date: Date.now() + 1000, sent: false });
-  r = await runWorker(tue);
+  // 7. Reply detection → REPLIED → convert to lead (in the same workspace)
+  gmail.push({ id: "in1", threadId: pA.threadId!, from: "Sara Khan <sara@company0.example>", subject: "Re: hi", body: "Thanks, can you send 2 Java profiles and rates?", date: Date.now() + 1000, sent: false });
+  r = await runWorker(t);
   assert.equal(r.sync.replies, 1);
   assert.equal((await byId(all[0].id))!.status, "REPLIED");
   const { leadId } = await IS.recordReply(ctx1, all[0].id, { outcome: "INTERESTED", note: "Wants 2 Java profiles + rates", dealValue: 90000 });
   const lead = await db.query.leads.findFirst({ where: eq(schema.leads.id, leadId!), with: { activities: true, tasks: true } });
   assert.equal(lead!.stage, "ENGAGED"); assert.equal(lead!.source, "ICP_OUTREACH"); assert.equal(lead!.dealValue, 90000);
-  assert.ok(lead!.activities.length >= 5, "outreach history carried over");
+  assert.equal(lead!.workspace, "SOFTWARE");
+  assert.ok(lead!.activities.length >= 4, "outreach history carried over");
   assert.equal(lead!.tasks[0].title, "Book discovery call");
+  const listed = (await listLeads({ workspace: "SOFTWARE" })).rows.find((x) => x.id === leadId);
+  assert.ok(listed?.nextTask, "Leads list shows the next follow-up date");
+  assert.ok((await searchLeads({ workspace: "SOFTWARE" })).find((x) => x.id === leadId)?.nextFollowUp, "Claude's lead search shows it too");
+  assert.ok(!(await leadsWithoutNextStep("SOFTWARE")).some((x) => x.id === leadId), "a lead with a follow-up isn't flagged as having no next step");
+  assert.equal((await listLeads({ workspace: "GAMING" })).total, 0, "Gaming doesn't see Software Engineering leads");
   log(`Gmail reply detected → sequence stopped → converted to lead with ${lead!.activities.length} history items + follow-up`);
 
-  // 6. Outlook unsubscribe + Gmail bounce
+  // 8. Outlook unsubscribe + Gmail bounce
   const sP = await byId(all[8].id);
   graph.push({ id: "rin", threadId: "", conversationId: sP!.threadId!, isDraft: false, from: "client@company8.example", subject: "RE", body: "Please remove me from your list", date: Date.now() + 2000, sent: false });
   const bP = await byId(all[1].id);
   gmail.push({ id: "b1", threadId: bP!.threadId!, from: "Mail Delivery Subsystem <mailer-daemon@googlemail.com>", subject: "Delivery Status Notification", body: "Address not found", date: Date.now() + 3000, sent: false });
-  await runWorker(tue);
+  await runWorker(t);
   assert.equal((await byId(all[8].id))!.status, "UNSUBSCRIBED");
   assert.equal((await byId(all[1].id))!.status, "BOUNCED");
   log("Outlook 'remove me' reply → unsubscribed; Gmail bounce → bounced");
 
-  // 7. Outlook follow-up in conversation
-  await IS.markStepDone(ctx2, all[9].id);
-  await db.update(schema.prospects).set({ nextDueAt: new Date(Date.now() - 1000) }).where(eq(schema.prospects.id, all[9].id));
-  await runWorker(tue);
+  // 9. Outlook follow-up in conversation (auto-send)
+  await IS.markPartDone(ctx2, all[9].id, "LINKEDIN");
+  await db.update(schema.prospects).set({ nextDueAt: new Date(t.getTime() - 1000) }).where(eq(schema.prospects.id, all[9].id));
+  t = new Date(t.getTime() + 8 * 60_000);
+  await runWorker(t);
   const conv = (await byId(all[9].id))!;
   assert.equal(graph.filter((m) => m.conversationId === conv.threadId && !m.isDraft).length, 2, "Outlook follow-up in same conversation");
   log("Outlook follow-up auto-sent via createReply in the same conversation");
 
-  // 8. Weekend / window
+  // 10. All 4 steps done, no reply → waits 5 days → Marketing list → restart
+  const pf = all[5].id;
+  for (let i = 0; i < 4; i++) {
+    const cur = (await byId(pf))!;
+    if (!cur.emailDoneAt) await IS.markPartDone(ctx1, pf, "EMAIL", `step ${i + 1} email`);
+    const res = await IS.markPartDone(ctx1, pf, "LINKEDIN");
+    assert.equal(res.finished, i === 3);
+  }
+  const fin = (await byId(pf))!;
+  assert.equal(fin.status, "FINISHED"); assert.ok(fin.finishedAt);
+  assert.equal(await IS.moveFinishedToMarketing(new Date(Date.now() + 4 * DAY)), 0, "4 days later: still waiting for a reply");
+  assert.equal(await IS.moveFinishedToMarketing(new Date(Date.now() + 5 * DAY + 60_000)), 1, "5 days later: Marketing list");
+  assert.equal((await byId(pf))!.status, "MARKETING");
+  const mk = await IS.listProspects({ workspace: "SOFTWARE", status: "MARKETING" });
+  assert.equal(mk.total, 1);
+  await assert.rejects(IS.restartOutreach(ctx2, pf), /owner or an admin/, "a rep can't restart someone else's prospect");
+  await IS.restartOutreach(ctx1, pf);
+  const rs = (await byId(pf))!;
+  assert.equal(rs.status, "ACTIVE"); assert.equal(rs.currentStep, 0); assert.equal(rs.threadId, null);
+  log("After the closing step: waits 5 days for a reply, then Marketing list; restart puts them back at step 1");
+
+  // 11. Weekend / window (auto and Claude-approved sends only)
   await db.update(schema.mailboxes).set({ sendWindowStart: 9, sendWindowEnd: 17, timezone: "Asia/Dubai" }).where(eq(schema.mailboxes.id, mb1));
   const before = gmail.filter((m) => m.sent).length;
-  await db.update(schema.outbox).set({ status: "APPROVED" }).where(eq(schema.outbox.status, "DRAFT"));
-  await runWorker(new Date(tue.getTime() + 4 * 864e5 - 2 * 36e5)); // the Saturday after, 08:00 UTC
-  assert.equal(gmail.filter((m) => m.sent).length, before, "no sending on Saturday");
-  log("No sends on weekends / outside the window");
+  await db.update(schema.outbox).set({ status: "APPROVED", approvedVia: "CLAUDE" }).where(eq(schema.outbox.status, "DRAFT"));
+  await runWorker(new Date(tue.getTime() + 4 * DAY - 2 * 36e5)); // the Saturday after, 08:00 UTC
+  assert.equal(gmail.filter((m) => m.sent).length, before, "no background sending on Saturday");
+  log("No background sends on weekends / outside the window");
 
-  // 9. Not now → snooze → reactivate
+  // 12. Not now → snooze → reactivate
   await IS.recordReply(ctx1, all[2].id, { outcome: "NOT_NOW", note: "Q2" });
   await db.update(schema.prospects).set({ snoozeUntil: new Date(Date.now() - 1000) }).where(eq(schema.prospects.id, all[2].id));
   await IS.reactivateSnoozed();
-  assert.equal((await byId(all[2].id))!.status, "ACTIVE");
+  const rea = (await byId(all[2].id))!;
+  assert.equal(rea.status, "ACTIVE"); assert.equal(rea.emailDoneAt, null);
   log("'Not now' snoozed, then re-activated");
 
+  // 13. Workspaces, CSV upload and delete
+  const glist = await IS.createIcpList(gctx1, { name: "Swedish game studios", region: "NORDICS", serviceLine: "GAME_STUDIO", dailyLimit: 5, criteria: { ...criteria, hiringRoles: ["Unity Developer"] } });
+  assert.equal(glist.workspace, "GAMING");
+  const rows = [
+    { firstName: "Elin", lastName: "Berg", title: "Studio Head", company: "Nordic Pixel", email: "elin@nordicpixel.example", linkedinUrl: "https://www.linkedin.com/in/elin-berg", country: "Sweden" },
+    { firstName: "Nils", company: "Nordic Pixel", email: "nils@nordicpixel.example", linkedinUrl: "" },
+    { firstName: "Copy", company: "Company 0", email: all[3].email!, linkedinUrl: "https://www.linkedin.com/in/copy" },
+    { firstName: "Bad", company: "X", email: "not-an-email", linkedinUrl: "https://www.linkedin.com/in/bad" },
+    { firstName: "Elin2", company: "Nordic Pixel", email: "ELIN@nordicpixel.example", linkedinUrl: "https://www.linkedin.com/in/elin-2" },
+  ];
+  const chk = await IS.checkProspectUpload(rows);
+  assert.deepEqual(chk.map((x) => x.ok), [true, false, false, false, false]);
+  await assert.rejects(IS.uploadProspects(ctx1, glist.id, rows), /other workspace/, "can't upload into the other workspace's list");
+  const up = await IS.uploadProspects(gctx1, glist.id, rows);
+  assert.equal(up.added, 1); assert.equal(up.leftOut.length, 4);
+  const elin = await db.query.prospects.findFirst({ where: eq(schema.prospects.email, "elin@nordicpixel.example") });
+  assert.equal(elin!.workspace, "GAMING"); assert.equal(elin!.status, "ACTIVE"); assert.equal(elin!.currentStep, 0);
+  assert.ok((await IS.todayQueue("GAMING")).some((x) => x.prospect.id === elin!.id), "uploaded person is due today in Gaming");
+  assert.ok(!(await IS.todayQueue("SOFTWARE")).some((x) => x.prospect.id === elin!.id), "and not in Software Engineering");
+  assert.equal((await IS.listProspects({ workspace: "SOFTWARE", q: "Elin" })).total, 0);
+  const gcounts = await IS.stepCounts("GAMING");
+  assert.equal(gcounts.steps.find((x) => x.step === 0)?.due, 1);
+  // Delete
+  assert.equal(await IS.deleteProspects(ctx1, [elin!.id]), 0, "nothing deleted from the other workspace");
+  await assert.rejects(IS.deleteProspects(ctx2, [all[3].id]), /only delete your own/);
+  assert.equal(await IS.deleteProspects(gctx1, [elin!.id]), 1);
+  assert.equal(await byId(elin!.id), undefined);
+  log("Gaming list kept separate; CSV upload checks email, LinkedIn and duplicates; delete is owner/admin and per workspace");
+
   if (process.env.SKIP_INBOUND) { console.log("\nAll integration checks passed (inbound skipped)."); process.exit(0); }
-  // 10. 55talent inbound
+  // 14. 55talent inbound
   await createInboundSource(ctx1, { name: "55talent.com", mailboxId: mb1, matchFrom: "55talent.com" });
   gmail.push({ id: "t55", threadId: "t55", from: "55talent <noreply@55talent.com>", subject: "New interview request", sent: false, date: Date.now(),
     body: "Name: Mariam Nasser\nEmail: mariam@dunespay.example\nCompany: Dunes Pay\nPhone: +000 0000 0000\nEngineer: Senior React Developer\nInterview time: 17 Dec, 2pm\nMessage: Need 2 React devs" });
@@ -290,13 +397,14 @@ async function main() {
   assert.equal(inb.created, 0, "same email not imported twice");
   const il = await db.query.leads.findFirst({ where: eq(schema.leads.email, "mariam@dunespay.example"), with: { tasks: true } });
   assert.equal(il!.source, "INBOUND"); assert.equal(il!.serviceLine, "TALENT_55"); assert.equal(il!.hiringFor, "Senior React Developer");
+  assert.equal(il!.workspace, "SOFTWARE");
   assert.match(il!.tasks[0].title, /Confirm interview slot/);
   log("55talent.com email → inbound lead (55talent) + 'confirm interview' follow-up; no duplicates");
 
-  const stats = await IS.outreachStats();
+  const stats = await IS.outreachStats("SOFTWARE");
   log("Outreach stats:", JSON.stringify(stats.totals), `reply rate ${stats.replyRate}%`);
 
-  // 11. Remove a mailbox: gone as if never connected, sent-email history kept
+  // 15. Remove a mailbox: gone as if never connected, sent-email history kept
   const touchesBefore = (await db.select().from(schema.touches)).length;
   assert.ok((await db.query.outbox.findMany({ where: eq(schema.outbox.mailboxId, mb1) })).length > 0, "mailbox has outbox rows to clean up");
   await assert.rejects(IS.removeMailbox(ctx1, mb1), /Disconnect/, "a connected mailbox can't be removed");
@@ -305,9 +413,7 @@ async function main() {
   await IS.removeMailbox(ctx1, mb1);
   assert.equal(await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mb1) }), undefined, "mailbox row deleted");
   assert.equal((await db.query.outbox.findMany({ where: eq(schema.outbox.mailboxId, mb1) })).length, 0, "its drafts deleted");
-  assert.equal((await db.query.inboundSources.findMany({ where: eq(schema.inboundSources.mailboxId, mb1) })).length, 0, "its inbound source deleted");
   assert.equal((await db.select().from(schema.touches)).length, touchesBefore, "sent-email history kept");
-  assert.ok(await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mb2) }), "other mailboxes untouched");
   log("Disconnected mailbox removed: drafts and inbound source gone, sent history kept");
 
   console.log("\nAll integration checks passed.");

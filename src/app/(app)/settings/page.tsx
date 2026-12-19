@@ -6,7 +6,9 @@ import { listUsers } from "@/lib/queries";
 import { getDefaultSequence, stepsFor } from "@/lib/services/inside-sales";
 import { addInboundSource, saveProfile, saveStep } from "@/lib/inside-actions";
 import { PageHeader } from "@/components/ui";
-import { AddUserForm, ChangePasswordForm } from "@/components/SettingsForms";
+import Link from "next/link";
+import { ChangePasswordForm } from "@/components/SettingsForms";
+import { dayLabel, WORKSPACE_INFO } from "@/lib/constants";
 import { CheckInboundButton, InboundToggle, MailboxRow, RunWorkerButton } from "@/components/SettingsInside";
 import { TEMPLATE_VARS } from "@/lib/templates";
 import { usageSummary } from "@/lib/ai-usage";
@@ -19,11 +21,11 @@ export default async function SettingsPage({ searchParams }: { searchParams: { m
     db.query.mailboxes.findMany({ where: eq(schema.mailboxes.userId, me.id), orderBy: asc(schema.mailboxes.createdAt) }),
     db.query.mailboxes.findMany({ with: { user: { columns: { name: true } } }, where: eq(schema.mailboxes.status, "CONNECTED") }),
     db.query.inboundSources.findMany({ orderBy: asc(schema.inboundSources.createdAt) }),
-    getDefaultSequence(),
+    getDefaultSequence(me.workspace),
     db.query.auditLog.findMany({ where: eq(schema.auditLog.actor, "CLAUDE"), orderBy: desc(schema.auditLog.createdAt), limit: 15, with: undefined }),
     me.role === "ADMIN" ? usageSummary() : Promise.resolve(null),
   ]);
-  const steps = await stepsFor(seq.id);
+  const steps = await stepsFor(seq.id, me.workspace);
   const appUrl = (process.env.APP_URL || process.env.NEXTAUTH_URL || "").replace(/\/$/, "");
   const userName = (id: string | null) => users.find((u) => u.id === id)?.name ?? "—";
 
@@ -94,19 +96,22 @@ export default async function SettingsPage({ searchParams }: { searchParams: { m
 
       <section className="card space-y-4 p-5" id="sequence">
         <div>
-          <h2 className="text-sm font-semibold">Outreach sequence: {seq.name}</h2>
-          <p className="text-sm text-slate-500">Variables: {TEMPLATE_VARS.map((v) => `{{${v}}}`).join(" ")}. Add a fallback with a pipe, e.g. {"{{hiring_role|engineers}}"}. Follow-up emails with no subject are sent as replies in the same thread.</p>
+          <h2 className="text-sm font-semibold">Outreach sequence · {WORKSPACE_INFO[me.workspace].full}</h2>
+          <p className="text-sm text-slate-500">4 steps, each an email plus a LinkedIn action. The next step opens when both parts are done and its day has come. No reply 5 days after the closing step moves the person to the Marketing list. Switch workspace in the menu to edit the other sequence. Variables: {TEMPLATE_VARS.map((v) => `{{${v}}}`).join(" ")}. Add a fallback with a pipe, e.g. {"{{hiring_role|engineers}}"}. Follow-up emails with no subject are sent as replies in the same thread.</p>
         </div>
         {steps.map((s) => (
           <details key={s.id} className="rounded-lg border border-[#E7E9F0] p-3">
-            <summary className="cursor-pointer text-sm"><b>Day {s.dayOffset + 1}</b> · {s.channel === "EMAIL" ? "Email" : s.channel === "LINKEDIN" ? "LinkedIn" : "Call"} · {s.name}</summary>
+            <summary className="cursor-pointer text-sm"><b>Step {s.position + 1}</b> · {dayLabel(s.dayOffset)} · {s.name} · email{s.linkedinName ? ` + LinkedIn ${s.linkedinName.toLowerCase()}` : ""}</summary>
             <form action={saveStep.bind(null, s.id)} className="mt-3 grid gap-2">
               <div className="grid gap-2 sm:grid-cols-[1fr,8rem]">
                 <input name="name" className="input" defaultValue={s.name} aria-label="Step name" />
                 <input name="dayOffset" type="number" min={0} className="input" defaultValue={s.dayOffset} aria-label="Days after start" title="Days after the prospect enters the sequence" />
               </div>
-              {s.channel === "EMAIL" && <input name="subject" className="input" defaultValue={s.subject ?? ""} placeholder="Subject (blank = reply in thread)" aria-label="Subject" />}
-              <textarea name="body" rows={7} className="input" defaultValue={s.body} aria-label="Message" />
+              <span className="label mb-0 mt-1">Email</span>
+              <input name="subject" className="input" defaultValue={s.subject ?? ""} placeholder="Subject (blank = reply in thread)" aria-label="Subject" />
+              <textarea name="body" rows={7} className="input" defaultValue={s.body} aria-label="Email message" />
+              <span className="label mb-0 mt-1">LinkedIn {s.linkedinName ? `(${s.linkedinName.toLowerCase()})` : ""}</span>
+              <textarea name="linkedinBody" rows={3} className="input" defaultValue={s.linkedinBody ?? ""} aria-label="LinkedIn message" maxLength={s.position === 0 ? 300 : 1900} placeholder={s.position === 0 ? "Connection note (LinkedIn allows 300 characters)" : "LinkedIn message"} />
               <div><button className="btn-primary">Save step</button></div>
             </form>
           </details>
@@ -143,16 +148,15 @@ export default async function SettingsPage({ searchParams }: { searchParams: { m
         )}
       </section>
 
-      <section className="card p-5">
-        <h2 className="mb-3 text-sm font-semibold">Team</h2>
-        <table className="w-full text-sm">
-          <thead><tr className="border-b border-[#E7E9F0]"><th className="th pl-0">Name</th><th className="th">Email</th><th className="th">Role</th></tr></thead>
-          <tbody className="divide-y divide-[#EEF0F4]">
-            {users.map((u) => <tr key={u.id}><td className="py-2">{u.name}</td><td className="px-3 py-2 text-slate-600">{u.email}</td><td className="px-3 py-2">{u.role === "ADMIN" ? "Admin" : "Sales rep"}</td></tr>)}
-          </tbody>
-        </table>
-        {me.role === "ADMIN" && <AddUserForm />}
-      </section>
+      {me.role === "ADMIN" && (
+        <section className="card flex flex-wrap items-center justify-between gap-3 p-5">
+          <div>
+            <h2 className="text-sm font-semibold">Team & access</h2>
+            <p className="text-sm text-slate-500">{users.length} people. Invite people by email, choose their role and workspaces, or deactivate accounts.</p>
+          </div>
+          <Link href="/team" className="btn-secondary">Open Team & access</Link>
+        </section>
+      )}
 
       <section className="card p-5">
         <h2 className="mb-3 text-sm font-semibold">Change your password</h2>

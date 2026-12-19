@@ -5,12 +5,13 @@ Lead management for FiftyFive Technologies. It tracks prospects from first touch
 ## How it works
 
 ```
-ICP list (Apollo filters + hiring signals) ─▶ Prospects ─▶ 6-step sequence (email + LinkedIn)
+ICP list (Apollo filters + hiring signals, or described to Claude) ─▶ Prospects ─▶ 4 steps, each email + LinkedIn (day 0, 4, 9, 14)
       ▲ refills every weekday morning              │ emails sent from the rep's Gmail/Outlook
                                                    ▼
                        replies / bounces / unsubscribes detected automatically
                                                    ▼
              Interested / Meeting ─▶ Lead in pipeline (with full outreach history)
+             No reply 5 days after the closing step ─▶ Marketing list (export or restart)
 55talent.com enquiry emails ───────▶ Lead (service line 55talent) + reply-within-1h follow-up
 Claude (connector + plugin) ───────▶ can do all of the above as the signed-in rep
 ```
@@ -19,11 +20,16 @@ Claude (connector + plugin) ───────▶ can do all of the above as 
 
 **Inside sales**
 - **ICP lists:** Apollo people search by decision-maker title, company location, size and industry, plus **hiring signals**: roles in the company's active job posts, where the jobs are, minimum open roles and posting date. On import, emails are revealed (Apollo credits) and each company's matching job post is stored as its signal. Lists refill automatically every weekday from 07:00, up to their daily limit, and skip anyone already in the CRM.
-- **Sequence:** 6 steps over 14 days (intro email, LinkedIn connect, follow-up, LinkedIn message, case study, break-up). Wording, timing and subjects are editable in Settings, and templates use `{{hiring_role}}`, `{{company}}`, regional client examples and the rep's signature.
-- **Today's activities:** the rep's daily queue. Every email can be edited, saved as a draft and sent with **Send now**, or with **Send all now** for up to 25 at a time. LinkedIn steps come with the message ready to copy; there's also skip, and replies to handle.
+- **Two workspaces:** FiftyFive Software Engineering and FiftyFive Gaming, switched at the top of the menu. Each has its own ICP lists, prospects, leads, pipeline, ICP options and sequence wording (Gaming pitches FiftyFive Game Studio). Admins use both; team members use the ones they were given and see the whole team's data there.
+- **Only qualified people:** ICP lists only add people with an Apollo-verified email and a LinkedIn profile (`linkedin.com/in/…`).
+- **Build with Claude:** describe the ideal customer in words; Claude sets the Apollo filters and runs the search. The filters stay editable.
+- **Sequence:** 4 steps: Intro (day 0), Follow-up 1 (day 4), Follow-up 2 (day 9), Closing (day 14). Each step is an email plus a LinkedIn action (connection request, then messages). The next step opens only when both parts are done and its day has come. The email part is ticked automatically when sent; LinkedIn is done by the rep on LinkedIn and marked done. No reply 5 days after the closing step moves the person to the **Marketing list** (export CSV, or restart outreach). Wording and days are editable per workspace in Settings; templates use `{{hiring_role}}`, `{{company}}`, regional client examples and the rep's signature.
+- **Today's activities:** five tabs (Step 1–4 and the Marketing list) with only what is due today or overdue. Every email can be edited, written with Claude (3 suggestions based on the ICP, prospect and step, or a rewrite on instruction), saved as a draft and sent with **Send now**. **Send all** never sends a burst: the first email goes now (unless one went out in the last 7 minutes) and the rest are queued 7–10 minutes apart, within the daily cap; the queue can be cancelled or one email removed.
+- **Upload and delete:** upload prospects from a CSV into an ICP list (each row needs an email and a LinkedIn profile; duplicates are skipped). Prospects and leads can be deleted one at a time or in bulk, by their owner or an admin.
+- **Team & access** (admins): invite by email with role (Admin / Team member) and workspaces. The single-use link (7 days) is emailed from the admin's connected inbox; the invitee's email is their username and they set their name and password. Admins can change roles and workspaces, deactivate and reactivate people (their Claude access is revoked too), and resend or revoke invites. There's always at least one admin, and every change is in the audit log.
 - **Email sending (Gmail + Outlook):** each rep connects their own Google Workspace or Microsoft 365 mailbox (OAuth; tokens AES-256 encrypted).
   - **Send now** sends at once from the rep's own inbox. Because a person chose to send it, it ignores the sending window, but it still respects the daily cap, only goes to prospects still in their sequence, never sends the same email twice, and is audit-logged.
-  - **Auto-send** (optional) also sends due emails for the rep in the background, within a sending window, Mon–Fri, in the rep's time zone, with the same daily cap.
+  - **Auto-send** (optional) also sends due emails for the rep in the background, within a sending window, Mon–Fri, in the rep's time zone, with the same daily cap, one at a time and at least 7 minutes apart.
   - **Lead emails:** on a lead's page, **Email** sends a one-off email from the rep's inbox. It can reply in the original outreach thread, and it's logged in the lead's activity.
   - Follow-ups are sent as replies in the same thread (Gmail `threadId` + `In-Reply-To`; Outlook `createReply`).
 - **Reply detection:** every run checks each prospect's thread. A reply stops the sequence and shows up for triage; "unsubscribe / remove me" auto-closes the prospect; bounces mark it bounced.
@@ -66,15 +72,16 @@ npm run worker                # background jobs every 5 min (or call /api/cron f
 ### Background jobs
 `runWorker()` (every 5 minutes) does the following, in order:
 1. Re-activates snoozed prospects.
-2. Refills the ICP lists.
-3. Prepares drafts.
-4. Sends approved emails.
-5. Detects replies and bounces.
-6. Imports 55talent.com enquiries.
+2. Moves people with no reply 5 days after the closing step to the Marketing list.
+3. Refills the ICP lists.
+4. Prepares drafts.
+5. Sends queued emails (Send all) at their time, and approved/auto-send emails one per mailbox per run, at least 7 minutes apart.
+6. Detects replies and bounces.
+7. Imports 55talent.com enquiries.
 
 Run it with `npm run worker` on a server, or let Vercel Cron call `/api/cron` (`vercel.json` is included and sends `Authorization: Bearer $CRON_SECRET`). On Kubeship, add it as a cron job (see `DEPLOY.md`).
 
-**Send now** doesn't depend on this job. Reply and bounce detection, auto-send, ICP refills and 55talent imports do, so without a scheduler, replies are not picked up.
+**Send now** doesn't depend on this job. The Send all queue, the Marketing list, reply and bounce detection, auto-send, ICP refills and 55talent imports do, so without a scheduler these don't happen.
 
 ### Connecting mailboxes
 - **Google Workspace:** in Google Cloud, create an OAuth client (Web) and set the consent screen to **Internal**, so no Google verification is needed for fiftyfivetech.io accounts. Enable the Gmail API. Redirect: `{APP_URL}/api/mail/google/callback`.
@@ -89,8 +96,10 @@ Run it with `npm run worker` on a server, or let Vercel Cron call `/api/cron` (`
 4. Change the URL in the FiftyFive Sales plugin's `.mcp.json` and add the plugin for the skills.
 
 ### Tests
-`npm run typecheck`, `npm run build`, then `npm run test:engine` and `npm run test:assistant` (disposable DB).
-`npx tsx scripts/test/integration.ts` runs the whole engine against a **disposable** database, with Apollo, Gmail and Outlook mocked. It covers import + signals, refill, drafts, review vs auto-send, caps, windows, in-thread follow-ups, reply, bounce and unsubscribe detection, conversion, snooze and 55talent inbound. **It truncates tables.**
+`npm run typecheck`, `npm run build`, then against a **disposable** database (they truncate tables), in this order: `npm run test:engine`, `npm run test:send`, `npm run test:team`, then `SKIP_INBOUND=1 npm run test:engine && npm run test:assistant` (the assistant test uses the engine test's data).
+- `test:engine`: the whole engine with Apollo, Gmail and Outlook mocked: verified-only import + signals, refill, the 4-step email + LinkedIn flow, spacing, caps, windows, in-thread follow-ups, reply/bounce/unsubscribe, conversion, Marketing list, snooze, workspaces, CSV upload, delete and 55talent inbound.
+- `test:send`: Send now, drafts, Send all queue (spacing, cap, cancel), lead emails.
+- `test:team`: invites, roles, deactivate, workspace checks in Claude's tools, Write with Claude and Build with Claude (Claude API mocked).
 
 Sign in with `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD`, then change the password in **Settings**.
 

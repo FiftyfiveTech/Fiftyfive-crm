@@ -2,22 +2,27 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
+import { cookies } from "next/headers";
 import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { db, schema } from "@/db";
-import { requireAdmin, requireUser } from "@/lib/auth";
-import type { IcpCriteria } from "@/db/schema";
+import { requireAdmin, requireUser, WS_COOKIE } from "@/lib/auth";
+import type { IcpCriteria, Workspace } from "@/db/schema";
 import { ApolloError, type ApolloProspect } from "@/lib/apollo";
 import {
   createIcpList,
   importToList,
   emptyImportResult,
-  markStepDone,
+  markPartDone,
   previewIcpSearch,
   recordReply,
   refillList,
   removeMailbox as removeMailboxService,
-  skipStep,
+  restartOutreach,
+  deleteProspects as deleteProspectsService,
+  checkProspectUpload,
+  uploadProspects as uploadProspectsService,
+  type UploadRow,
   updateIcpList,
   updateStep,
   type ImportResult,
@@ -25,17 +30,28 @@ import {
 import { audit, ServiceError, type Ctx } from "@/lib/services/context";
 import { createInboundSource, syncInboundSources } from "@/lib/services/inbound";
 import { runWorker } from "@/lib/mail/worker";
-import { saveEmailDraft, sendLeadEmail, sendManyNow, sendProspectEmailNow } from "@/lib/mail/send-now";
-import type { ReplyOutcome } from "@/lib/constants";
+import * as team from "@/lib/services/team";
+import { saveEmailDraft, sendAllSpaced, sendLeadEmail, sendProspectEmailNow, unqueue } from "@/lib/mail/send-now";
+import { isWorkspace, WORKSPACE_INFO, type ReplyOutcome } from "@/lib/constants";
 
 const { outbox, mailboxes, inboundSources, users } = schema;
 
 async function ctx(): Promise<Ctx> {
-  return { user: await requireUser(), actor: "USER" };
+  const u = await requireUser();
+  return { user: { id: u.id, name: u.name, email: u.email, role: u.role }, actor: "USER", workspace: u.workspace, allowedWorkspaces: u.workspaces };
 }
 const refresh = () => {
-  for (const p of ["/today", "/icp", "/prospects", "/leads", "/pipeline", "/dashboard", "/settings"]) revalidatePath(p, "layout");
+  for (const p of ["/today", "/icp", "/prospects", "/marketing", "/leads", "/pipeline", "/dashboard", "/settings", "/team"]) revalidatePath(p, "layout");
 };
+
+/** Switches the workspace for this browser (only to one the person can use). */
+export async function setWorkspace(ws: string) {
+  const u = await requireUser();
+  if (!isWorkspace(ws) || !u.workspaces.includes(ws)) return { ok: false as const, error: "You don't have access to that workspace" };
+  cookies().set(WS_COOKIE, ws, { path: "/", httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", maxAge: 60 * 60 * 24 * 365 });
+  revalidatePath("/", "layout");
+  return { ok: true as const, name: WORKSPACE_INFO[ws as Workspace].full };
+}
 const fail = (e: unknown) => ({ ok: false as const, error: e instanceof ServiceError || e instanceof ApolloError ? e.message : (e as Error).message ?? "Something went wrong" });
 
 /* ------------------------------- ICP lists ------------------------------- */
@@ -112,10 +128,22 @@ export async function toggleIcp(listId: string, field: "active" | "autoRefill", 
 
 /* ------------------------------ Daily queue ------------------------------ */
 
-export async function stepDone(prospectId: string, note?: string) {
-  const c = await ctx();
+/** Marks the email or LinkedIn part of a prospect's current step as done. */
+export async function partDone(prospectId: string, part: "EMAIL" | "LINKEDIN", step?: number, note?: string) {
   try {
-    await markStepDone(c, prospectId, note);
+    const c = await ctx();
+    if (part !== "EMAIL" && part !== "LINKEDIN") throw new ServiceError("Unknown part");
+    const r = await markPartDone(c, z.string().uuid().parse(prospectId), part, note ? String(note).slice(0, 1000) : undefined, typeof step === "number" && Number.isInteger(step) ? step : undefined);
+    refresh();
+    return { ok: true as const, ...r, nextDueAt: r.nextDueAt?.toISOString() ?? null };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function restartProspect(prospectId: string) {
+  try {
+    await restartOutreach(await ctx(), z.string().uuid().parse(prospectId));
     refresh();
     return { ok: true as const };
   } catch (e) {
@@ -123,12 +151,37 @@ export async function stepDone(prospectId: string, note?: string) {
   }
 }
 
-export async function stepSkip(prospectId: string) {
-  const c = await ctx();
+export async function deleteProspects(ids: string[]) {
   try {
-    await skipStep(c, prospectId);
+    const n = await deleteProspectsService(await ctx(), z.array(z.string().uuid()).min(1).max(1000).parse(ids));
     refresh();
-    return { ok: true as const };
+    return { ok: true as const, deleted: n };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+const uploadRow = z.object({
+  firstName: z.string().max(200).optional(), lastName: z.string().max(200).optional(), title: z.string().max(300).optional(),
+  company: z.string().max(300).optional(), email: z.string().max(320).optional(), linkedinUrl: z.string().max(500).optional(),
+  city: z.string().max(200).optional(), country: z.string().max(200).optional(), phone: z.string().max(60).optional(),
+});
+
+/** Checks uploaded rows (email, LinkedIn, duplicates) before anything is added. */
+export async function checkUpload(rows: UploadRow[]) {
+  try {
+    await ctx();
+    return { ok: true as const, rows: await checkProspectUpload(z.array(uploadRow).max(2000).parse(rows)) };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function uploadProspects(listId: string, rows: UploadRow[]) {
+  try {
+    const r = await uploadProspectsService(await ctx(), z.string().uuid().parse(listId), z.array(uploadRow).max(2000).parse(rows));
+    refresh();
+    return { ok: true as const, ...r };
   } catch (e) {
     return fail(e);
   }
@@ -198,17 +251,34 @@ export async function sendNow(prospectId: string, edit?: { subject: string; body
   }
 }
 
-/** Sends several prospects' current emails now (up to 25 per click, stops at the daily limit). */
-export async function sendAllNow(prospectIds: string[]) {
+/**
+ * "Send all": never a burst. The first email goes now (if nothing is queued yet), the rest are queued one every
+ * 7–10 minutes and sent by the background job at their times. Up to 25 per click, within the daily limit.
+ */
+export async function sendAll(prospectIds: string[]) {
   try {
     const c = await ctx();
     const ids = z.array(z.string().uuid()).max(500).parse(prospectIds);
-    const r = await sendManyNow(c, ids);
+    const r = await sendAllSpaced(c, ids);
     refresh();
-    const parts = [`Sent ${r.sent}`];
+    const at = (d: Date | null) => (d ? d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Dubai" }) : "");
+    const parts = [];
+    if (r.sentNow) parts.push("Sent 1 now");
+    if (r.queued) parts.push(`${r.queued} queued, one every 7–10 minutes (last at ${at(r.lastAt)})`);
     if (r.failed.length) parts.push(`${r.failed.length} not sent: ${r.failed[0].error}`);
-    if (r.skipped) parts.push(`${r.skipped} left for the next click`);
-    return { ok: true as const, message: parts.join(" · "), sent: r.sent, failed: r.failed.length };
+    if (r.overCap) parts.push(`${r.overCap} left for later (daily limit or 25 per click)`);
+    return { ok: true as const, message: parts.join(" · ") || "Nothing to send", ...r, lastAt: r.lastAt?.toISOString() ?? null };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** Takes one email out of the Send all queue (or cancels the whole queue), back to drafts. */
+export async function removeFromQueue(prospectId?: string) {
+  try {
+    const n = await unqueue(await ctx(), prospectId ? z.string().uuid().parse(prospectId) : undefined);
+    refresh();
+    return { ok: true as const, count: n };
   } catch (e) {
     return fail(e);
   }
@@ -267,6 +337,7 @@ export async function saveStep(stepId: string, fd: FormData) {
     dayOffset: Number(fd.get("dayOffset") ?? 0),
     subject: (String(fd.get("subject") ?? "").trim() || null) as string | null,
     body: String(fd.get("body") ?? ""),
+    ...(fd.has("linkedinBody") ? { linkedinBody: String(fd.get("linkedinBody") ?? "").trim() || null } : {}),
   });
   refresh();
 }
@@ -304,4 +375,65 @@ export async function checkInboundNow() {
   const r = await syncInboundSources();
   refresh();
   return r;
+}
+
+/* ------------------------------ Team & access ----------------------------- */
+
+
+async function adminCtx(): Promise<Ctx> {
+  const u = await requireAdmin();
+  return { user: { id: u.id, name: u.name, email: u.email, role: u.role }, actor: "USER", workspace: u.workspace, allowedWorkspaces: u.workspaces };
+}
+
+const roleOf = (r: unknown): "ADMIN" | "REP" => (r === "ADMIN" ? "ADMIN" : "REP");
+const wsOf = (w: unknown) => (Array.isArray(w) ? w.map(String) : []);
+
+export async function inviteMember(input: { email: string; role: string; workspaces: string[] }) {
+  try {
+    const r = await team.inviteUser(await adminCtx(), { email: String(input.email ?? ""), role: roleOf(input.role), workspaces: wsOf(input.workspaces) });
+    revalidatePath("/team");
+    return { ok: true as const, link: r.link, emailed: r.emailed, from: r.from, emailError: r.emailError, email: r.email };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function resendInvite(inviteId: string) {
+  try {
+    const r = await team.resendInvite(await adminCtx(), inviteId);
+    revalidatePath("/team");
+    return { ok: true as const, link: r.link, emailed: r.emailed, from: r.from, emailError: r.emailError, email: r.email };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function revokeInvite(inviteId: string) {
+  try {
+    await team.revokeInvite(await adminCtx(), inviteId);
+    revalidatePath("/team");
+    return { ok: true as const };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function updateMember(userId: string, input: { role: string; workspaces: string[] }) {
+  try {
+    await team.updateMember(await adminCtx(), userId, { role: roleOf(input.role), workspaces: wsOf(input.workspaces) });
+    revalidatePath("/team");
+    return { ok: true as const };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function setMemberActive(userId: string, active: boolean) {
+  try {
+    await team.setMemberActive(await adminCtx(), userId, Boolean(active));
+    revalidatePath("/team");
+    return { ok: true as const };
+  } catch (e) {
+    return fail(e);
+  }
 }
