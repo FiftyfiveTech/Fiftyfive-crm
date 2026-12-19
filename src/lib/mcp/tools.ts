@@ -115,7 +115,7 @@ export const TOOLS: Tool[] = [
   }),
   tool({
     name: "create_icp_list",
-    description: "Create an ICP list from Apollo criteria + hiring signals. With import_count > 0 it immediately pulls that many new prospects (reveals emails with Apollo credits) and starts them on step 1 today. The list then refills daily.",
+    description: "Create an ICP list from Apollo criteria + hiring signals. With import_count > 0 it immediately pulls that many new prospects (reveals emails with Apollo credits) and starts them on step 1 today. Only people with an Apollo-verified email and a LinkedIn profile are added; the result counts those left out (notVerified, noLinkedin). The list then refills daily.",
     schema: z.object({
       name: z.string().min(3),
       region: regionE,

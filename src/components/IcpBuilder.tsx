@@ -39,7 +39,7 @@ export function IcpBuilder({ users, meId, apolloConfigured }: { users: { id: str
   const [serviceLine, setServiceLine] = useState("STAFF_AUGMENTATION");
   const [ownerId, setOwnerId] = useState(meId);
   const [dailyLimit, setDailyLimit] = useState(25);
-  const [revealEmails, setRevealEmails] = useState(true);
+  const revealEmails = true; // always: needed to check the email is verified
   const [autoRefill, setAutoRefill] = useState(true);
   const [c, setC] = useState<IcpCriteria>({
     titles: ["CTO", "VP Engineering", "Head of Engineering"],
@@ -74,7 +74,7 @@ export function IcpBuilder({ users, meId, apolloConfigured }: { users: { id: str
       const people = withPeople && result ? result.people.filter((p) => picked.has(p.apolloId)) : [];
       const r = await createIcpAndImport({ name, region, serviceLine, ownerId, dailyLimit, revealEmails, autoRefill, criteria: c }, people);
       if (!r.ok) return setError(r.error);
-      router.push(`/icp/${r.listId}?imported=${r.result.imported}&skipped=${r.result.skipped}`);
+      router.push(`/icp/${r.listId}?imported=${r.result.imported}&skipped=${r.result.skipped}&unverified=${r.result.notVerified}&nolinkedin=${r.result.noLinkedin}`);
     });
 
   return (
@@ -87,7 +87,7 @@ export function IcpBuilder({ users, meId, apolloConfigured }: { users: { id: str
         <div><label className="label">New prospects per day</label><input className="input" type="number" min={1} max={200} value={dailyLimit} onChange={(e) => setDailyLimit(Number(e.target.value))} /></div>
         <div className="flex flex-col justify-end gap-1.5 text-sm">
           <label className="flex items-center gap-2"><input type="checkbox" checked={autoRefill} onChange={(e) => setAutoRefill(e.target.checked)} /> Refill from Apollo every morning</label>
-          <label className="flex items-center gap-2"><input type="checkbox" checked={revealEmails} onChange={(e) => setRevealEmails(e.target.checked)} /> Reveal emails on import (uses Apollo credits)</label>
+          <p className="text-slate-600">Only people with a <b>verified email</b> and a <b>LinkedIn profile</b> are added. Emails are revealed on import (uses Apollo credits).</p>
         </div>
       </section>
 
@@ -148,7 +148,7 @@ export function IcpBuilder({ users, meId, apolloConfigured }: { users: { id: str
               </tbody>
             </table>
           </div>
-          <p className="text-xs text-slate-500">On import, emails are revealed through Apollo and each company&apos;s matching job post is attached as its hiring signal.</p>
+          <p className="text-xs text-slate-500">Apollo only returns people with a verified email. On import, each email is revealed and checked, and anyone without a verified email or a LinkedIn profile is left out. Each company&apos;s matching job post is attached as its hiring signal.</p>
         </section>
       )}
     </div>

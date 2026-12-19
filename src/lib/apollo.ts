@@ -15,6 +15,8 @@ export type ApolloProspect = {
   lastName: string | null;
   title: string | null;
   email: string | null;
+  /** Apollo's email status: "verified", "unverified", "extrapolated", "unavailable"… (null when unknown). */
+  emailStatus: string | null;
   phone: string | null;
   linkedinUrl: string | null;
   city: string | null;
@@ -89,6 +91,7 @@ function mapProspect(p: any, kind: "contact" | "person"): ApolloProspect {
     lastName: p.last_name || p.last_name_obfuscated || null,
     title: p.title ?? null,
     email,
+    emailStatus: email ? (p.email_status ?? p.contact_email_status ?? null) : null,
     phone,
     linkedinUrl: p.linkedin_url ?? null,
     city: p.city ?? null,
@@ -134,6 +137,8 @@ export async function searchPeople(opts: {
   minOpenJobs?: number;
   /** Only jobs posted within the last N days */
   postedWithinDays?: number;
+  /** Only people whose email Apollo has verified */
+  verifiedEmailOnly?: boolean;
   page?: number;
   perPage?: number;
 }): Promise<ApolloSearchResult> {
@@ -149,6 +154,7 @@ export async function searchPeople(opts: {
     organization_job_locations: opts.jobLocations?.length ? opts.jobLocations : undefined,
     organization_num_jobs_range: opts.minOpenJobs ? { min: opts.minOpenJobs } : undefined,
     organization_job_posted_at_range: since ? { min: since } : undefined,
+    contact_email_status: opts.verifiedEmailOnly ? ["verified"] : undefined,
     page: opts.page ?? 1,
     per_page: opts.perPage ?? 25,
   });

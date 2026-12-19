@@ -11,6 +11,7 @@ import { ApolloError, type ApolloProspect } from "@/lib/apollo";
 import {
   createIcpList,
   importToList,
+  emptyImportResult,
   markStepDone,
   previewIcpSearch,
   recordReply,
@@ -84,7 +85,7 @@ export async function createIcpAndImport(input: IcpFormInput, people: ApolloPros
       autoRefill: input.autoRefill,
       criteria: criteriaSchema.parse(input.criteria),
     });
-    const res: ImportResult = people.length ? await importToList(c, list.id, people) : { imported: 0, skipped: 0, emailsRevealed: 0, errors: [] };
+    const res: ImportResult = people.length ? await importToList(c, list.id, people) : emptyImportResult();
     refresh();
     return { ok: true as const, listId: list.id, result: res };
   } catch (e) {

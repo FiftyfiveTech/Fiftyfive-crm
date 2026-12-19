@@ -165,6 +165,8 @@ export function apolloFilters(c: IcpCriteria) {
     jobLocations: c.jobLocations,
     minOpenJobs: c.minOpenJobs,
     postedWithinDays: c.postedWithinDays,
+    // ICP lists only take people Apollo has a verified email for (see qualifies()).
+    verifiedEmailOnly: true,
   };
 }
 
@@ -206,14 +208,38 @@ async function upsertCompany(p: ApolloProspect["company"], fallbackCountry: stri
   return row.id;
 }
 
-export type ImportResult = { imported: number; skipped: number; emailsRevealed: number; errors: string[] };
+export type ImportResult = {
+  imported: number;
+  /** Already in the CRM as a prospect or lead */
+  skipped: number;
+  /** Left out: no email, or the email isn't verified by Apollo */
+  notVerified: number;
+  /** Left out: no LinkedIn profile */
+  noLinkedin: number;
+  emailsRevealed: number;
+  errors: string[];
+};
+
+export const emptyImportResult = (): ImportResult => ({ imported: 0, skipped: 0, notVerified: 0, noLinkedin: 0, emailsRevealed: 0, errors: [] });
+
+/** A personal LinkedIn profile URL (linkedin.com/in/…), not a company page or search link. */
+export function hasLinkedinProfile(url: string | null | undefined) {
+  return Boolean(url && /^(https?:\/\/)?([a-z]{2,3}\.)?linkedin\.com\/in\/[^/?#\s]+/i.test(url.trim()));
+}
+
+/** ICP rule: only people with an Apollo-verified email and a LinkedIn profile go into a list. */
+export function qualifies(p: Pick<ApolloProspect, "email" | "emailStatus" | "linkedinUrl">): "ok" | "notVerified" | "noLinkedin" {
+  if (!p.email || (p.emailStatus ?? "").toLowerCase() !== "verified") return "notVerified";
+  if (!hasLinkedinProfile(p.linkedinUrl)) return "noLinkedin";
+  return "ok";
+}
 
 /** Adds Apollo people to an ICP list and starts them on step 1 today. */
 export async function importToList(ctx: Ctx, listId: string, people: ApolloProspect[], opts: { limit?: number } = {}): Promise<ImportResult> {
   const list = await db.query.icpLists.findFirst({ where: eq(icpLists.id, listId) });
   if (!list) throw new ServiceError("ICP list not found");
   const steps = await stepsFor(list.sequenceId);
-  const res: ImportResult = { imported: 0, skipped: 0, emailsRevealed: 0, errors: [] };
+  const res = emptyImportResult();
   const signalCache = new Map<string, HiringSignal | null>();
   const limit = opts.limit ?? Infinity;
 
@@ -233,19 +259,40 @@ export async function importToList(ctx: Ctx, listId: string, people: ApolloProsp
         continue;
       }
 
+      // Reveal the email (Apollo credits): needed to check that it is verified.
+      // Always on, because ICP lists only take people with a verified email.
       let p = person;
-      if (list.revealEmails && !p.email && person.kind === "person") {
+      if (!p.email && person.kind === "person") {
         try {
           const enriched = await enrichPerson(person.apolloId);
           if (enriched.email) res.emailsRevealed++;
-          p = { ...person, ...enriched, kind: "person", apolloId: person.apolloId, company: { ...person.company, ...enriched.company } };
+          p = {
+            ...person,
+            ...enriched,
+            linkedinUrl: enriched.linkedinUrl ?? person.linkedinUrl,
+            kind: "person",
+            apolloId: person.apolloId,
+            company: { ...person.company, ...enriched.company },
+          };
           if (p.email && (await db.query.leads.findFirst({ where: eq(leads.email, p.email.toLowerCase()), columns: { id: true } }))) {
             res.skipped++;
             continue;
           }
         } catch (e) {
           res.errors.push(`Email reveal failed for ${person.firstName}: ${(e as Error).message}`);
+          continue;
         }
+      }
+
+      // Only people with a verified email and a LinkedIn profile
+      const q = qualifies(p);
+      if (q !== "ok") {
+        res[q]++;
+        continue;
+      }
+      if (await db.query.prospects.findFirst({ where: eq(prospects.email, p.email!.toLowerCase()), columns: { id: true } })) {
+        res.skipped++;
+        continue;
       }
 
       let signal: HiringSignal | null = null;
@@ -295,9 +342,10 @@ export async function refillList(ctx: Ctx, listId: string, count?: number): Prom
   const list = await db.query.icpLists.findFirst({ where: eq(icpLists.id, listId) });
   if (!list) throw new ServiceError("ICP list not found");
   const want = count ?? list.dailyLimit;
-  const total: ImportResult = { imported: 0, skipped: 0, emailsRevealed: 0, errors: [] };
+  const total = emptyImportResult();
   let page = list.nextApolloPage;
-  for (let i = 0; i < 6 && total.imported < want; i++) {
+  // Up to 10 pages of 25: some people are left out (no verified email or no LinkedIn), so look a bit further.
+  for (let i = 0; i < 10 && total.imported < want; i++) {
     let res;
     try {
       res = await searchPeople({ ...apolloFilters(list.criteria), page, perPage: 25 });
@@ -312,6 +360,8 @@ export async function refillList(ctx: Ctx, listId: string, count?: number): Prom
     const r = await importToList(ctx, listId, res.prospects, { limit: want - total.imported });
     total.imported += r.imported;
     total.skipped += r.skipped;
+    total.notVerified += r.notVerified;
+    total.noLinkedin += r.noLinkedin;
     total.emailsRevealed += r.emailsRevealed;
     total.errors.push(...r.errors);
     page = page >= res.totalPages ? 1 : page + 1;

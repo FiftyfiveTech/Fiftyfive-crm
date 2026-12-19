@@ -10,7 +10,7 @@ import { ProspectTable } from "@/components/ProspectTable";
 import { IcpControls } from "@/components/IcpControls";
 import { regionLabel, serviceLabel, EMPLOYEE_RANGES } from "@/lib/constants";
 
-export default async function IcpDetail({ params, searchParams }: { params: { id: string }; searchParams: { imported?: string; skipped?: string } }) {
+export default async function IcpDetail({ params, searchParams }: { params: { id: string }; searchParams: { imported?: string; skipped?: string; unverified?: string; nolinkedin?: string } }) {
   await requireUser();
   const list = await db.query.icpLists.findFirst({ where: eq(schema.icpLists.id, params.id), with: { owner: { columns: { name: true } } } });
   if (!list) notFound();
@@ -30,7 +30,10 @@ export default async function IcpDetail({ params, searchParams }: { params: { id
       />
       {searchParams.imported && (
         <div className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">
-          Added {searchParams.imported} prospects to today&apos;s queue{Number(searchParams.skipped) ? `; skipped ${searchParams.skipped} already in the CRM` : ""}.
+          Added {searchParams.imported} prospects to today&apos;s queue
+          {Number(searchParams.skipped) ? `; skipped ${searchParams.skipped} already in the CRM` : ""}
+          {Number(searchParams.unverified) ? `; left out ${searchParams.unverified} without a verified email` : ""}
+          {Number(searchParams.nolinkedin) ? `; left out ${searchParams.nolinkedin} without a LinkedIn profile` : ""}.
         </div>
       )}
       <div className="mb-6 grid gap-4 lg:grid-cols-3">

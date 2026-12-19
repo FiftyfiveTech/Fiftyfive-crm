@@ -29,6 +29,11 @@ const people = Array.from({ length: 30 }, (_, i) => ({
   organization: { id: `org_${i % 10}`, name: `Company ${i % 10}`, primary_domain: `company${i % 10}.example`, estimated_num_employees: 120, industry: "SaaS", country: "United Arab Emirates" },
 }));
 
+// People that only exist for the "left out" checks: not returned by search, only by people/match.
+const extras = ["ap_x_unverified", "ap_x_noemail", "ap_x_nolinkedin", "ap_x_companypage", "ap_x_ok"].map((id) => ({
+  ...people[0], id, organization: { ...people[0].organization, id: "org_x", name: "Extra Test Co", primary_domain: "extra-test.example" },
+}));
+
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = typeof input === "string" ? input : input.toString();
   const method = init?.method ?? "GET";
@@ -40,13 +45,22 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     assert.deepEqual(b.q_organization_job_titles, ["Java Developer", "DevOps Engineer"], "hiring signal filter sent");
     assert.equal(b.organization_num_jobs_range.min, 2);
     assert.ok(b.organization_job_posted_at_range.min, "posted-at filter sent");
+    assert.deepEqual(b.contact_email_status, ["verified"], "only people with a verified email");
     const page = b.page ?? 1;
     return json({ people: people.slice((page - 1) * 10, page * 10), total_entries: 30, pagination: { total_pages: 3 } });
   }
   if (url.includes("api.apollo.io/api/v1/people/match")) {
     const id = JSON.parse(body).id as string;
-    const p = people.find((x) => x.id === id)!;
-    return json({ person: { ...p, last_name: "Khan", email: `${p.first_name.toLowerCase()}.${id}@${p.organization.primary_domain}` } });
+    const p = [...people, ...extras].find((x) => x.id === id)!;
+    return json({
+      person: {
+        ...p,
+        last_name: "Khan",
+        email: id.endsWith("_noemail") ? null : `${p.first_name.toLowerCase()}.${id}@${p.organization.primary_domain}`,
+        email_status: id.endsWith("_unverified") ? "unverified" : id.endsWith("_noemail") ? "unavailable" : "verified",
+        linkedin_url: id.endsWith("_nolinkedin") ? null : id.endsWith("_companypage") ? "https://www.linkedin.com/company/acme-test" : `https://www.linkedin.com/in/${p.first_name.toLowerCase()}-${id}`,
+      },
+    });
   }
   if (url.includes("/job_postings")) {
     return json({ organization_job_postings: [
@@ -146,6 +160,21 @@ async function main() {
   const refill = await IS.refillList(ctx1, list.id);
   assert.equal(refill.imported, 6, "refill respects daily limit");
   log("Daily refill pulled 6 new prospects (= daily limit)");
+
+  // Only verified email + LinkedIn profile
+  assert.equal(IS.qualifies({ email: "a@b.example", emailStatus: "Verified", linkedinUrl: "linkedin.com/in/a-b" }), "ok");
+  assert.equal(IS.qualifies({ email: "a@b.example", emailStatus: "extrapolated", linkedinUrl: "https://www.linkedin.com/in/a" }), "notVerified");
+  assert.equal(IS.qualifies({ email: "a@b.example", emailStatus: "verified", linkedinUrl: "https://www.linkedin.com/search/results/people/?keywords=a" }), "noLinkedin");
+  const extraIn = extras.map((x) => ({ kind: "person" as const, apolloId: x.id, firstName: x.first_name, lastName: null, title: x.title, email: null, emailStatus: null, phone: null, linkedinUrl: null, city: null, country: null, company: { name: "Extra Test Co", domain: "extra-test.example", industry: null, employeeCount: null, linkedinUrl: null, apolloOrgId: "org_x", country: null } }));
+  const strict = await IS.importToList(ctx1, list.id, extraIn);
+  assert.equal(strict.imported, 1, "only the person with a verified email + LinkedIn profile");
+  assert.equal(strict.notVerified, 2, "unverified email and no email left out");
+  assert.equal(strict.noLinkedin, 2, "no LinkedIn and a company page instead of a profile left out");
+  const inList = await db.query.prospects.findMany({ where: eq(schema.prospects.icpListId, list.id) });
+  assert.ok(inList.every((x) => x.email && /linkedin\.com\/in\//.test(x.linkedinUrl ?? "")), "every prospect in the list has an email and a LinkedIn profile");
+  assert.ok(inList.some((x) => x.apolloPersonId === "ap_x_ok"));
+  await db.delete(schema.prospects).where(eq(schema.prospects.apolloPersonId, "ap_x_ok")); // keep the counts below unchanged
+  log("Only people with a verified email and a LinkedIn profile are added (4 left out: unverified, no email, no LinkedIn, company page)");
 
   // 2. Mailboxes: rep 1 on Gmail (review mode), rep 2 on Outlook (auto-send)
   const mb1 = await connectMailbox("GOOGLE", u1.id, "code1");

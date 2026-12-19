@@ -3,6 +3,15 @@
 import { useState, useTransition } from "react";
 import { refillNow, toggleIcp } from "@/lib/inside-actions";
 
+function importSummary(r: { imported: number; skipped: number; notVerified: number; noLinkedin: number; errors: string[] }) {
+  const parts = [`Added ${r.imported}`];
+  if (r.skipped) parts.push(`${r.skipped} already in the CRM`);
+  if (r.notVerified) parts.push(`${r.notVerified} left out: no verified email`);
+  if (r.noLinkedin) parts.push(`${r.noLinkedin} left out: no LinkedIn profile`);
+  if (r.errors.length) parts.push(r.errors[0]);
+  return parts.join(" · ");
+}
+
 export function IcpControls({ listId, active, autoRefill, dailyLimit }: { listId: string; active: boolean; autoRefill: boolean; dailyLimit: number }) {
   const [pending, start] = useTransition();
   const [msg, setMsg] = useState<string | null>(null);
@@ -14,7 +23,7 @@ export function IcpControls({ listId, active, autoRefill, dailyLimit }: { listId
       <button className="btn-secondary" disabled={pending} onClick={() => start(() => toggleIcp(listId, "active", !active))}>{active ? "Pause list" : "Resume list"}</button>
       <button className="btn-primary" disabled={pending} onClick={() => start(async () => {
         const r = await refillNow(listId);
-        setMsg(r.ok ? `Added ${r.result.imported}, skipped ${r.result.skipped}${r.result.errors.length ? ` · ${r.result.errors[0]}` : ""}` : r.error);
+        setMsg(r.ok ? importSummary(r.result) : r.error);
       })}>{pending ? "Pulling…" : `Pull ${dailyLimit} more from Apollo`}</button>
       {msg && <span className="w-full text-right text-xs text-slate-600">{msg}</span>}
     </div>
